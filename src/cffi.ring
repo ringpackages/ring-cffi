@@ -210,26 +210,28 @@
     /**
      * Reads a 64-bit integer from a pointer as a string to avoid precision loss.
      * @param pPtr Pointer to read from.
-     * @param nIndex Optional array index.
+     * @param nIndex Array index (pass NULL for none).
+     * @param nUnsigned 1 for unsigned 64-bit (pass 0 for signed).
      * @return The 64-bit integer as a Ring string.
      */
-    func i64Get pPtr, nIndex
+    func i64Get pPtr, nIndex, nUnsigned
         if isNull(nIndex)
-            return cffi_get_i64(pPtr)
+            return cffi_get_i64(pPtr, NULL, nUnsigned)
         ok
-        return cffi_get_i64(pPtr, nIndex)
+        return cffi_get_i64(pPtr, nIndex, nUnsigned)
 
     /**
      * Writes a 64-bit integer to a pointer from a string to avoid precision loss.
      * @param pPtr Pointer to write to.
      * @param cValue 64-bit integer as a Ring string.
-     * @param nIndex Optional array index.
+     * @param nIndex Array index (pass NULL for none).
+     * @param nUnsigned 1 for unsigned 64-bit (pass 0 for signed).
      */
-    func i64Set pPtr, cValue, nIndex
+    func i64Set pPtr, cValue, nIndex, nUnsigned
         if isNull(nIndex)
-            cffi_set_i64(pPtr, cValue)
+            cffi_set_i64(pPtr, cValue, NULL, nUnsigned)
         else
-            cffi_set_i64(pPtr, cValue, nIndex)
+            cffi_set_i64(pPtr, cValue, nIndex, nUnsigned)
         ok
 
     /**

@@ -1547,9 +1547,22 @@ class CFFITest
 		oTest = new FFI
 		pI64 = oTest.alloc("int64")
 		cValue = "1234567890123456789"
-		oTest.i64Set(pI64, cValue, NULL)
-		cResult = oTest.i64Get(pI64, NULL)
+		oTest.i64Set(pI64, cValue, NULL, 0)
+		cResult = oTest.i64Get(pI64, NULL, 0)
 		assertEq(cResult, cValue, "i64Get/i64Set should work in FFI class")
+
+		pU64 = oTest.alloc("uint64")
+		cMax = "18446744073709551615"
+		oTest.i64Set(pU64, cMax, NULL, 1)
+		assertEq(oTest.i64Get(pU64, NULL, 1), cMax,
+			"i64Get/i64Set unsigned max roundtrip should work in FFI class")
+
+		pU64Arr = oTest.allocArray("uint64", 2)
+		oTest.i64Set(pU64Arr, cMax, 0, 1)
+		oTest.i64Set(pU64Arr, "9223372036854775808", 1, 1)
+		assertEq(oTest.i64Get(pU64Arr, 0, 1), cMax, "unsigned indexed i64Get/i64Set element 0")
+		assertEq(oTest.i64Get(pU64Arr, 1, 1), "9223372036854775808",
+			"unsigned indexed i64Get/i64Set element 1")
 
 	func test_ffi_class_deref
 		oTest = new FFI

@@ -523,8 +523,8 @@ Calling conventions depend on the CPU architecture and OS ABI:
 | `isNullPtr(pPtr)` | `pPtr`: pointer — pointer to check | Check if pointer is NULL |
 | `ptrGet(pPtr, cType)` | `pPtr`: pointer — memory pointer, `cType`: string — type name | Read value from pointer |
 | `ptrSet(pPtr, cType, value)` | `pPtr`: pointer — memory pointer, `cType`: string — type name, `value`: any — value to write | Write value to pointer |
-| `i64Get(pPtr, [nIndex])` | `pPtr`: pointer — memory pointer, `nIndex`: number (optional) — array index | Read 64-bit integer as string (avoids precision loss) |
-| `i64Set(pPtr, cValue, [nIndex])` | `pPtr`: pointer — memory pointer, `cValue`: string — 64-bit integer as string, `nIndex`: number (optional) — array index | Write 64-bit integer from string |
+| `i64Get(pPtr, [nIndex, nUnsigned])` | `pPtr`: pointer — memory pointer, `nIndex`: number (pass NULL for none), `nUnsigned`: number — 1 for unsigned | Read 64-bit integer as string (avoids precision loss) |
+| `i64Set(pPtr, cValue, [nIndex, nUnsigned])` | `pPtr`: pointer — memory pointer, `cValue`: string — 64-bit integer as string, `nIndex`: number (pass NULL for none), `nUnsigned`: number — 1 for unsigned | Write 64-bit integer from string |
 | `i128Get(pPtr, [nIndex, nUnsigned])` | `pPtr`: pointer — memory pointer, `nIndex`: number (pass NULL for none), `nUnsigned`: number — 1 for unsigned | Read 128-bit integer as string (exact) |
 | `i128Set(pPtr, cValue, [nIndex, nUnsigned])` | `pPtr`: pointer — memory pointer, `cValue`: string — 128-bit integer as string, `nIndex`: number (pass NULL for none), `nUnsigned`: number — 1 for unsigned | Write 128-bit integer from string |
 | `ldGet(pPtr, [nIndex])` | `pPtr`: pointer — memory pointer, `nIndex`: number (optional) — array index | Read long double as string (exact round-trip: up to 21 digits on x86, 34 on Linux AArch64) |
