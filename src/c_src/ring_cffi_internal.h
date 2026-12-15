@@ -182,6 +182,10 @@ typedef struct FFI_Callback {
 	ffi_cif cif;
 	ffi_type **ffi_arg_types;
 	char *call_buf;
+	/* Reusable buffer for C string callback returns. The pointer stays valid
+	   until the next invocation of this callback or its destruction. */
+	char *ret_str_buf;
+	size_t ret_str_cap;
 } FFI_Callback;
 
 typedef struct FFI_BoundFunc {
@@ -199,6 +203,12 @@ typedef struct FFI_Library {
 	RingState *ring_state;
 } FFI_Library;
 
+typedef struct FFI_OwnedString {
+	void *slot;
+	char *buf;
+	size_t cap;
+} FFI_OwnedString;
+
 typedef struct FFI_Context {
 	RingState *ring_state;
 	VM *vm;
@@ -209,6 +219,9 @@ typedef struct FFI_Context {
 	HashTable *type_cache;
 	HashTable *cdef_funcs;
 	List *gc_list;
+	FFI_OwnedString *owned_strings;
+	size_t owned_string_count;
+	size_t owned_string_cap;
 	char error_msg[1024];
 	int error_code;
 } FFI_Context;
@@ -288,6 +301,7 @@ void ffi_gc_free_bound_func(void *state, void *ptr);
 
 char *ffi_lowerdup(FFI_Context *ctx, const char *str);
 char *ffi_cstring_unescape(RingState *state, const char *src);
+bool ffi_cstring_store(RingState *state, const char *src, char **buf, size_t *cap);
 
 /* ============================================================
  * Type system helpers (used across modules)

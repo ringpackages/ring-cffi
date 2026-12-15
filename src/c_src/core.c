@@ -107,6 +107,8 @@ void ffi_gc_free_callback(void *state, void *ptr)
 		ring_state_free((RingState *)state, cb->ring_func_name);
 	if (cb->call_buf)
 		ring_state_free((RingState *)state, cb->call_buf);
+	if (cb->ret_str_buf)
+		ring_state_free((RingState *)state, cb->ret_str_buf);
 	ring_state_free((RingState *)state, cb);
 }
 
@@ -211,6 +213,13 @@ void ffi_context_free(void *state, void *ptr)
 	if (ctx->gc_list)
 		ring_list_delete_gc(pRingState, ctx->gc_list);
 
+	for (size_t i = 0; i < ctx->owned_string_count; i++) {
+		if (ctx->owned_strings[i].buf)
+			ring_state_free(pRingState, ctx->owned_strings[i].buf);
+	}
+	if (ctx->owned_strings)
+		ring_state_free(pRingState, ctx->owned_strings);
+
 	ring_state_free(pRingState, ctx);
 	if (g_ffi_ctx == ctx)
 		g_ffi_ctx = NULL;
@@ -284,13 +293,8 @@ char *ffi_lowerdup(FFI_Context *ctx, const char *str)
 	return dup;
 }
 
-char *ffi_cstring_unescape(RingState *state, const char *src)
+static char *ffi_cstring_unescape_into(const char *src, char *dst)
 {
-	size_t len = strlen(src);
-	char *dst = (char *)ring_state_malloc(state, len + 1);
-	if (!dst)
-		return NULL;
-
 	char *out = dst;
 	const char *in = src;
 	while (*in) {
@@ -369,6 +373,38 @@ char *ffi_cstring_unescape(RingState *state, const char *src)
 	}
 	*out = '\0';
 	return dst;
+}
+
+char *ffi_cstring_unescape(RingState *state, const char *src)
+{
+	size_t len = strlen(src);
+	char *dst = (char *)ring_state_malloc(state, len + 1);
+	if (!dst)
+		return NULL;
+	return ffi_cstring_unescape_into(src, dst);
+}
+
+bool ffi_cstring_store(RingState *state, const char *src, char **buf, size_t *cap)
+{
+	if (!src || !buf || !cap)
+		return false;
+	size_t needed = strlen(src) + 1;
+	if (*buf == NULL) {
+		*buf = (char *)ring_state_malloc(state, needed);
+		if (!*buf) {
+			*cap = 0;
+			return false;
+		}
+		*cap = needed;
+	} else if (needed > *cap) {
+		char *new_buf = (char *)ring_state_realloc(state, *buf, *cap, needed);
+		if (!new_buf)
+			return false;
+		*buf = new_buf;
+		*cap = needed;
+	}
+	ffi_cstring_unescape_into(src, *buf);
+	return true;
 }
 
 #ifndef _WIN32

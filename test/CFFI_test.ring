@@ -436,8 +436,10 @@ class CFFITest
 		run("test_callback_invoke_direct", :test_callback_invoke_direct)
 		run("test_callback_no_stale_return", :test_callback_no_stale_return)
 		run("test_callback_long_signature", :test_callback_long_signature)
+		run("test_callback_string_return_reuses_buffer", :test_callback_string_return_reuses_buffer)
 		run("test_set_callback_in_struct", :test_set_callback_in_struct)
 		run("test_set_pointer_invalid_raises", :test_set_pointer_invalid_raises)
+		run("test_set_pointer_string_reuses_buffer", :test_set_pointer_string_reuses_buffer)
 		run("test_invoke_plain_list_for_ptr_raises", :test_invoke_plain_list_for_ptr_raises)
 		run("test_struct_invalid_field_raises", :test_struct_invalid_field_raises)
 		run("test_wstring_utf8_roundtrip", :test_wstring_utf8_roundtrip)
@@ -2357,6 +2359,15 @@ class CFFITest
 		oCb = cffi_callback("test_callback_handler", "void", aArgs)
 		assertIsPointer(oCb, "callback with 150 params allocates call_buf cleanly")
 
+	func test_callback_string_return_reuses_buffer
+		oCb = cffi_callback("test_cb_str", "string", ["int"])
+		oFn = cffi_funcptr(oCb, "char*", ["int"])
+		pFirst = cffi_invoke(oFn, [1])
+		assertEq(cffi_tostring(pFirst), "cb-hello", "callback string return first value")
+		pSecond = cffi_invoke(oFn, [2])
+		assertEq(cffi_tostring(pSecond), "cb-other", "callback string return second value")
+		assert(pFirst = pSecond, "callback string returns reuse one bounded buffer")
+
 	func test_set_callback_in_struct
 		oDef = cffi_struct("CbHolder", [["fn", "ptr"]])
 		pHolder = cffi_struct_new(oDef)
@@ -2383,6 +2394,44 @@ class CFFITest
 			nRaised = 1
 		done
 		assertEq(nRaised, 1, "cffi_set rejects plain list for ptr")
+
+	func test_set_pointer_string_reuses_buffer
+		pPtr = cffi_new("ptr")
+		cffi_set(pPtr, "ptr", "alpha")
+		pFirst = cffi_get(pPtr, "ptr")
+		assertEq(cffi_tostring(pFirst), "alpha", "pointer slot initial string value")
+		cffi_set(pPtr, "ptr", "bravo")
+		pSecond = cffi_get(pPtr, "ptr")
+		assertEq(cffi_tostring(pSecond), "bravo", "pointer slot overwritten string value")
+		assert(pFirst = pSecond, "pointer slot overwrite reuses one bounded buffer")
+
+		pOther = cffi_new("ptr")
+		cffi_set(pOther, "ptr", "other")
+		pOtherVal = cffi_get(pOther, "ptr")
+		assert(!(pOtherVal = pSecond), "distinct pointer slots keep separate buffers")
+		assertEq(cffi_tostring(pOtherVal), "other", "second pointer slot value intact")
+		assertEq(cffi_tostring(pSecond), "bravo", "first pointer slot value intact")
+
+		oDef = cffi_struct("StrPtrHolder", [["name", "ptr"]])
+		pHolder = cffi_struct_new(oDef)
+		pField = cffi_field(pHolder, oDef, "name")
+		cffi_set(pField, "ptr", "one")
+		pFieldFirst = cffi_get(pField, "ptr")
+		cffi_set(pField, "ptr", "two")
+		pFieldSecond = cffi_get(pField, "ptr")
+		assertEq(cffi_tostring(pFieldSecond), "two", "struct pointer field overwrite value")
+		assert(pFieldFirst = pFieldSecond, "struct pointer field overwrite reuses buffer")
+
+		cLong = ""
+		for i = 1 to 300
+			cLong += "x"
+		next
+		cffi_set(pPtr, "ptr", cLong)
+		assertEq(cffi_tostring(cffi_get(pPtr, "ptr")), cLong, "pointer slot handles longer string")
+		cffi_set(pPtr, "ptr", "tail")
+		assertEq(cffi_tostring(cffi_get(pPtr, "ptr")), "tail", "pointer slot handles shorter string")
+		assertEq(cffi_tostring(cffi_get(pOther, "ptr")), "other",
+			"growing one slot does not disturb another")
 
 	func test_invoke_plain_list_for_ptr_raises
 		oStrlen = cffi_func(oFFI.library(), "strlen", "int", ["ptr"])

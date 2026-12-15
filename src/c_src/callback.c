@@ -147,12 +147,12 @@ void ffi_callback_handler(ffi_cif *cif, void *ret, void **args, void *user_data)
 					}
 				} else if (rtype->kind == FFI_KIND_STRING && rtype->pointer_depth == 0) {
 					if (ring_list_isstring(res_list, res_idx)) {
-						char *copy = ffi_string_new(cb->ctx, ring_list_getstring(res_list, res_idx));
-						if (copy) {
-							ring_list_addcustomringpointer_gc(state, cb->ctx->gc_list, copy,
-															  ffi_gc_free_ptr);
+						if (ffi_cstring_store(state, ring_list_getstring(res_list, res_idx),
+											  &cb->ret_str_buf, &cb->ret_str_cap)) {
+							*(void **)ret = cb->ret_str_buf;
+						} else {
+							*(void **)ret = NULL;
 						}
-						*(void **)ret = copy;
 					} else if (ring_list_islist(res_list, res_idx)) {
 						List *ptr_list = ring_list_getlist(res_list, res_idx);
 						*(void **)ret = ring_list_iscpointerlist_gc(state, ptr_list)

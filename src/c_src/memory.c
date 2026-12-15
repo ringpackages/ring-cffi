@@ -530,6 +530,39 @@ RING_FUNC(ring_cffi_get)
 	}
 }
 
+static FFI_OwnedString *ffi_find_owned_string(FFI_Context *ctx, void *slot)
+{
+	for (size_t i = 0; i < ctx->owned_string_count; i++) {
+		if (ctx->owned_strings[i].slot == slot)
+			return &ctx->owned_strings[i];
+	}
+	return NULL;
+}
+
+static FFI_OwnedString *ffi_add_owned_string(FFI_Context *ctx, void *slot)
+{
+	if (ctx->owned_string_count >= ctx->owned_string_cap) {
+		size_t new_cap = ctx->owned_string_cap == 0 ? 8 : ctx->owned_string_cap * 2;
+		size_t old_size = sizeof(FFI_OwnedString) * ctx->owned_string_cap;
+		size_t new_size = sizeof(FFI_OwnedString) * new_cap;
+		FFI_OwnedString *new_arr;
+		if (ctx->owned_strings)
+			new_arr = (FFI_OwnedString *)ring_state_realloc(ctx->ring_state, ctx->owned_strings,
+															old_size, new_size);
+		else
+			new_arr = (FFI_OwnedString *)ring_state_malloc(ctx->ring_state, new_size);
+		if (!new_arr)
+			return NULL;
+		ctx->owned_strings = new_arr;
+		ctx->owned_string_cap = new_cap;
+	}
+	FFI_OwnedString *rec = &ctx->owned_strings[ctx->owned_string_count++];
+	rec->slot = slot;
+	rec->buf = NULL;
+	rec->cap = 0;
+	return rec;
+}
+
 RING_FUNC(ring_cffi_set)
 {
 	if (RING_API_PARACOUNT < 3) {
@@ -605,12 +638,19 @@ RING_FUNC(ring_cffi_set)
 				val = ((FFI_Callback *)val)->code_ptr;
 		} else if (RING_API_ISSTRING(3)) {
 			const char *raw_str = RING_API_GETSTRING(3);
-			val = (void *)ffi_string_new(ctx, raw_str);
-			if (!val) {
+			FFI_OwnedString *owned = ffi_find_owned_string(ctx, elem_ptr);
+			if (!owned) {
+				owned = ffi_add_owned_string(ctx, elem_ptr);
+				if (!owned) {
+					RING_API_ERROR("ffi_set: out of memory tracking string");
+					return;
+				}
+			}
+			if (!ffi_cstring_store(ctx->ring_state, raw_str, &owned->buf, &owned->cap)) {
 				RING_API_ERROR("ffi_set: out of memory allocating string");
 				return;
 			}
-			ring_list_addcustomringpointer_gc(ctx->ring_state, ctx->gc_list, val, ffi_gc_free_ptr);
+			val = (void *)owned->buf;
 		} else if (RING_API_ISNUMBER(3) && RING_API_GETNUMBER(3) == 0) {
 			val = NULL;
 		} else {
