@@ -21,10 +21,11 @@
 #include <windows.h>
 typedef HMODULE FFI_LibHandle;
 FFI_LibHandle FFI_LoadLib_UTF8(const char *path);
+const char *FFI_LibError_Win32(void);
 #define FFI_LoadLib(path) FFI_LoadLib_UTF8(path)
 #define FFI_GetSym(h, name) GetProcAddress(h, name)
 #define FFI_CloseLib(h) FreeLibrary(h)
-#define FFI_LibError() "LoadLibrary failed"
+#define FFI_LibError() FFI_LibError_Win32()
 #else
 #include <dlfcn.h>
 typedef void *FFI_LibHandle;
@@ -98,6 +99,8 @@ typedef struct FFI_StructField {
 	size_t size;
 	size_t bit_width;
 	size_t bit_offset;
+	size_t array_count;
+	bool is_bitfield;
 	struct FFI_StructField *next;
 } FFI_StructField;
 
@@ -166,6 +169,7 @@ typedef struct FFI_Function {
 	ffi_type **ffi_arg_types;
 	ffi_call_plan *plan; /* reusable call plan for fixed-signature invokes */
 	bool cif_prepared;
+	bool bound;
 } FFI_Function;
 
 typedef struct FFI_Callback {
@@ -178,6 +182,10 @@ typedef struct FFI_Callback {
 	ffi_cif cif;
 	ffi_type **ffi_arg_types;
 	char *call_buf;
+	/* Reusable buffer for C string callback returns. The pointer stays valid
+	   until the next invocation of this callback or its destruction. */
+	char *ret_str_buf;
+	size_t ret_str_cap;
 } FFI_Callback;
 
 typedef struct FFI_BoundFunc {
@@ -195,15 +203,25 @@ typedef struct FFI_Library {
 	RingState *ring_state;
 } FFI_Library;
 
+typedef struct FFI_OwnedString {
+	void *slot;
+	char *buf;
+	size_t cap;
+} FFI_OwnedString;
+
 typedef struct FFI_Context {
 	RingState *ring_state;
 	VM *vm;
 	HashTable *structs;
 	HashTable *unions;
 	HashTable *enums;
+	HashTable *typedefs;
 	HashTable *type_cache;
 	HashTable *cdef_funcs;
 	List *gc_list;
+	FFI_OwnedString *owned_strings;
+	size_t owned_string_count;
+	size_t owned_string_cap;
 	char error_msg[1024];
 	int error_code;
 } FFI_Context;
@@ -260,6 +278,7 @@ void ffi_context_free(void *state, void *ptr);
 void ffi_set_error(FFI_Context *ctx, const char *fmt, ...);
 const char *ffi_get_error(FFI_Context *ctx);
 FFI_Context *get_or_create_context(void *pPointer);
+void ffi_ht_set_ptr(FFI_Context *ctx, HashTable *ht, const char *key, void *value);
 void cdef_funcs_set(FFI_Context *ctx, const char *key, void *value);
 
 /* ============================================================
@@ -282,6 +301,7 @@ void ffi_gc_free_bound_func(void *state, void *ptr);
 
 char *ffi_lowerdup(FFI_Context *ctx, const char *str);
 char *ffi_cstring_unescape(RingState *state, const char *src);
+bool ffi_cstring_store(RingState *state, const char *src, char **buf, size_t *cap);
 
 /* ============================================================
  * Type system helpers (used across modules)
@@ -290,10 +310,22 @@ char *ffi_cstring_unescape(RingState *state, const char *src);
 FFI_Type *ffi_type_primitive(FFI_Context *ctx, FFI_TypeKind kind);
 FFI_Type *ffi_type_ptr(FFI_Context *ctx, FFI_Type *base);
 FFI_Type *ffi_type_parse(FFI_Context *ctx, const char *type_str);
+/* Parse a field type with optional trailing inline array dimensions such as
+   "char[16]" or "int[2][3]". Sets *array_count to the total element count
+   (0 for a scalar). */
+FFI_Type *ffi_type_parse_array(FFI_Context *ctx, const char *type_str, size_t *array_count);
 size_t ffi_sizeof(FFI_Type *type);
+size_t ffi_get_primitive_size(FFI_TypeKind kind);
 bool ffi_is_64bit_int(FFI_TypeKind kind);
+bool ffi_is_unsigned_64bit_int(FFI_TypeKind kind);
 bool ffi_is_int128(FFI_TypeKind kind);
 bool ffi_kind_is_aggregate(FFI_TypeKind kind);
+/* True when a value of this type carries a pointer that Ring receives as a
+   cpointer (so it may alias an argument buffer that must outlive the call). */
+bool ffi_type_contains_pointer(FFI_Type *type);
+
+/* Strict base-10 integer parsing (rejects overflow and trailing garbage). */
+bool ffi_parse_i64(const char *s, void *out, bool is_unsigned);
 
 /* ABI name <-> ffi_abi mapping. Returns false for names not valid on this
    platform (strict: "stdcall" on x86-64 is rejected, not silently mapped). */
@@ -323,9 +355,12 @@ FFI_StructType *ffi_struct_define(FFI_Context *ctx, const char *name);
 int ffi_struct_add_field(FFI_Context *ctx, FFI_StructType *st, const char *name, FFI_Type *type,
 						 size_t bit_width);
 int ffi_struct_add_field_full(FFI_Context *ctx, FFI_StructType *st, const char *name,
-							  FFI_Type *type, size_t bit_width);
+							  FFI_Type *type, size_t bit_width, bool is_bitfield,
+							  size_t array_count);
 int ffi_struct_finalize(FFI_Context *ctx, FFI_StructType *st);
-int ffi_union_add_field(FFI_Context *ctx, FFI_UnionType *ut, const char *name, FFI_Type *type);
+int ffi_union_add_field(FFI_Context *ctx, FFI_UnionType *ut, const char *name, FFI_Type *type,
+						size_t array_count);
+int ffi_union_finalize(FFI_Context *ctx, FFI_UnionType *ut);
 
 /* ============================================================
  * Memory helpers
@@ -360,11 +395,27 @@ void ffi_write_bitfield(VM *vm, FFI_Context *ctx, void *ptr, FFI_TypeKind bf_kin
  * Function / Invoke helpers
  * ============================================================ */
 
+typedef struct FFI_TempAllocs {
+	void *stack[16];
+	size_t stack_sizes[16];
+	void **heap;
+	size_t *heap_sizes;
+	size_t count;
+	size_t cap;
+} FFI_TempAllocs;
+
+void ffi_temp_init(FFI_TempAllocs *t);
+bool ffi_temp_push(FFI_Context *ctx, FFI_TempAllocs *t, void *ptr, size_t size);
+void ffi_temp_pin_all(FFI_Context *ctx, FFI_TempAllocs *t);
+void ffi_temp_free_or_pin(FFI_Context *ctx, FFI_TempAllocs *t, const void *ret_ptr);
+void ffi_temp_free_all(FFI_Context *ctx, FFI_TempAllocs *t);
+
 FFI_Function *ffi_function_create(FFI_Context *ctx, void *func_ptr, FFI_Type *ret_type,
 								  FFI_Type **param_types, int param_count, ffi_abi abi);
 FFI_Type **parse_type_list(FFI_Context *ctx, List *type_list, int *out_count);
 int ffi_store_arg(FFI_Context *ctx, VM *pVM, List *aArgs, int i, int param_idx, FFI_Type *ptype,
-				  char *storage_ptr, ffi_type **out_ffi_type, size_t *out_size);
+				  char *storage_ptr, ffi_type **out_ffi_type, size_t *out_size,
+				  FFI_TempAllocs *temps, bool force_double);
 int ffi_call_function(FFI_Context *ctx, VM *pVM, FFI_Function *func, List *aArgs, int api_offset);
 int ffi_call_variadic(FFI_Context *ctx, VM *pVM, FFI_Function *func, List *aArgs, int api_offset);
 

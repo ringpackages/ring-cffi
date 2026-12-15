@@ -25,9 +25,16 @@ FFI_Context *ffi_context_new(RingState *state, VM *vm)
 	ctx->structs = ring_hashtable_new_gc(state);
 	ctx->unions = ring_hashtable_new_gc(state);
 	ctx->enums = ring_hashtable_new_gc(state);
+	ctx->typedefs = ring_hashtable_new_gc(state);
 	ctx->type_cache = ring_hashtable_new_gc(state);
 	ctx->cdef_funcs = ring_hashtable_new_gc(state);
 	ctx->gc_list = ring_list_new_gc(state, 0);
+
+	if (!ctx->structs || !ctx->unions || !ctx->enums || !ctx->typedefs || !ctx->type_cache ||
+		!ctx->cdef_funcs || !ctx->gc_list) {
+		ffi_context_free(state, ctx);
+		return NULL;
+	}
 
 	g_ffi_ctx = ctx;
 	return ctx;
@@ -100,6 +107,8 @@ void ffi_gc_free_callback(void *state, void *ptr)
 		ring_state_free((RingState *)state, cb->ring_func_name);
 	if (cb->call_buf)
 		ring_state_free((RingState *)state, cb->call_buf);
+	if (cb->ret_str_buf)
+		ring_state_free((RingState *)state, cb->ret_str_buf);
 	ring_state_free((RingState *)state, cb);
 }
 
@@ -194,6 +203,8 @@ void ffi_context_free(void *state, void *ptr)
 		ring_hashtable_delete_gc(pRingState, ctx->unions);
 	if (ctx->enums)
 		ring_hashtable_delete_gc(pRingState, ctx->enums);
+	if (ctx->typedefs)
+		ring_hashtable_delete_gc(pRingState, ctx->typedefs);
 	if (ctx->type_cache)
 		ring_hashtable_delete_gc(pRingState, ctx->type_cache);
 	if (ctx->cdef_funcs)
@@ -202,19 +213,33 @@ void ffi_context_free(void *state, void *ptr)
 	if (ctx->gc_list)
 		ring_list_delete_gc(pRingState, ctx->gc_list);
 
+	for (size_t i = 0; i < ctx->owned_string_count; i++) {
+		if (ctx->owned_strings[i].buf)
+			ring_state_free(pRingState, ctx->owned_strings[i].buf);
+	}
+	if (ctx->owned_strings)
+		ring_state_free(pRingState, ctx->owned_strings);
+
 	ring_state_free(pRingState, ctx);
 	if (g_ffi_ctx == ctx)
 		g_ffi_ctx = NULL;
 }
 
-void cdef_funcs_set(FFI_Context *ctx, const char *key, void *value)
+void ffi_ht_set_ptr(FFI_Context *ctx, HashTable *ht, const char *key, void *value)
 {
-	HashItem *item = ring_hashtable_finditem_gc(ctx->ring_state, ctx->cdef_funcs, key);
+	if (!ctx || !ht || !key)
+		return;
+	HashItem *item = ring_hashtable_finditem_gc(ctx->ring_state, ht, key);
 	if (item && item->nItemType == RING_HASHITEMTYPE_POINTER) {
 		item->HashValue.pValue = value;
 	} else {
-		ring_hashtable_newpointer_gc(ctx->ring_state, ctx->cdef_funcs, key, value);
+		ring_hashtable_newpointer_gc(ctx->ring_state, ht, key, value);
 	}
+}
+
+void cdef_funcs_set(FFI_Context *ctx, const char *key, void *value)
+{
+	ffi_ht_set_ptr(ctx, ctx->cdef_funcs, key, value);
 }
 
 FFI_Context *get_or_create_context(void *pPointer)
@@ -231,7 +256,10 @@ FFI_Context *get_or_create_context(void *pPointer)
 		List *pVar = ring_list_getlist(rootScope, i);
 		const char *varName = ring_list_getstring(pVar, RING_VAR_NAME);
 		if (strcmp(varName, "__cffi_ctx") == 0) {
-			g_ffi_ctx = (FFI_Context *)ring_list_getpointer(pVar, RING_VAR_VALUE);
+			FFI_Context *found = (FFI_Context *)ring_list_getpointer(pVar, RING_VAR_VALUE);
+			if (!found)
+				return NULL;
+			g_ffi_ctx = found;
 			g_ffi_ctx->vm = vm;
 			return g_ffi_ctx;
 		}
@@ -265,13 +293,8 @@ char *ffi_lowerdup(FFI_Context *ctx, const char *str)
 	return dup;
 }
 
-char *ffi_cstring_unescape(RingState *state, const char *src)
+static char *ffi_cstring_unescape_into(const char *src, char *dst)
 {
-	size_t len = strlen(src);
-	char *dst = (char *)ring_state_malloc(state, len + 1);
-	if (!dst)
-		return NULL;
-
 	char *out = dst;
 	const char *in = src;
 	while (*in) {
@@ -350,6 +373,38 @@ char *ffi_cstring_unescape(RingState *state, const char *src)
 	}
 	*out = '\0';
 	return dst;
+}
+
+char *ffi_cstring_unescape(RingState *state, const char *src)
+{
+	size_t len = strlen(src);
+	char *dst = (char *)ring_state_malloc(state, len + 1);
+	if (!dst)
+		return NULL;
+	return ffi_cstring_unescape_into(src, dst);
+}
+
+bool ffi_cstring_store(RingState *state, const char *src, char **buf, size_t *cap)
+{
+	if (!src || !buf || !cap)
+		return false;
+	size_t needed = strlen(src) + 1;
+	if (*buf == NULL) {
+		*buf = (char *)ring_state_malloc(state, needed);
+		if (!*buf) {
+			*cap = 0;
+			return false;
+		}
+		*cap = needed;
+	} else if (needed > *cap) {
+		char *new_buf = (char *)ring_state_realloc(state, *buf, *cap, needed);
+		if (!new_buf)
+			return false;
+		*buf = new_buf;
+		*cap = needed;
+	}
+	ffi_cstring_unescape_into(src, *buf);
+	return true;
 }
 
 #ifndef _WIN32

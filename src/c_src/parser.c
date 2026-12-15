@@ -31,7 +31,7 @@ static void cparser_free(CParser *p)
 static void cparser_skip_ws(CParser *p)
 {
 	while (*p->pos) {
-		if (isspace(*p->pos)) {
+		if (isspace((unsigned char)*p->pos)) {
 			p->pos++;
 		} else if (p->pos[0] == '/' && p->pos[1] == '/') {
 			while (*p->pos && *p->pos != '\n')
@@ -52,7 +52,8 @@ static bool cparser_match(CParser *p, const char *s)
 {
 	cparser_skip_ws(p);
 	size_t len = strlen(s);
-	if (strncmp(p->pos, s, len) == 0 && !isalnum(p->pos[len]) && p->pos[len] != '_') {
+	if (strncmp(p->pos, s, len) == 0 && !isalnum((unsigned char)p->pos[len]) &&
+		p->pos[len] != '_') {
 		p->pos += len;
 		return true;
 	}
@@ -80,14 +81,14 @@ static bool cparser_peek(CParser *p, const char *s)
 static bool cparser_ident(CParser *p, char *out, size_t sz)
 {
 	cparser_skip_ws(p);
-	if (!isalpha(*p->pos) && *p->pos != '_')
+	if (!isalpha((unsigned char)*p->pos) && *p->pos != '_')
 		return false;
 	size_t i = 0;
-	while ((isalnum(*p->pos) || *p->pos == '_') && i < sz - 1) {
+	while ((isalnum((unsigned char)*p->pos) || *p->pos == '_') && i < sz - 1) {
 		out[i++] = *p->pos++;
 	}
 	out[i] = '\0';
-	if (isalnum(*p->pos) || *p->pos == '_') {
+	if (isalnum((unsigned char)*p->pos) || *p->pos == '_') {
 		ffi_set_error(p->ctx, "Identifier too long (max %zu)", sz - 1);
 		return false;
 	}
@@ -97,7 +98,7 @@ static bool cparser_ident(CParser *p, char *out, size_t sz)
 static bool cparser_number(CParser *p, int64_t *val)
 {
 	cparser_skip_ws(p);
-	if (!isdigit(*p->pos) && *p->pos != '-' && *p->pos != '+')
+	if (!isdigit((unsigned char)*p->pos) && *p->pos != '-' && *p->pos != '+')
 		return false;
 	char *end;
 	*val = strtoll(p->pos, &end, 0);
@@ -256,7 +257,7 @@ static void cparser_type(CParser *p, char *out, size_t sz)
 
 	char peek_ident[512] = "";
 	char *save_pos = p->pos;
-	if (isalpha(*p->pos) || *p->pos == '_') {
+	if (isalpha((unsigned char)*p->pos) || *p->pos == '_') {
 		cparser_ident(p, peek_ident, sizeof(peek_ident));
 	}
 
@@ -337,11 +338,20 @@ static void cparser_type(CParser *p, char *out, size_t sz)
 	p->pending_abi = abi_save;
 }
 
-static bool cparser_parse_struct(CParser *p, bool is_union)
+typedef struct ParsedField {
+	char name[512];
+	char type[512];
+	size_t bit_width;
+	bool is_bitfield;
+	size_t array_count;
+} ParsedField;
+
+static bool cparser_parse_struct(CParser *p, bool is_union, bool is_typedef)
 {
 	char name[512] = "";
+	char alias[512] = "";
 	cparser_skip_ws(p);
-	if (isalpha(*p->pos) || *p->pos == '_') {
+	if (isalpha((unsigned char)*p->pos) || *p->pos == '_') {
 		cparser_ident(p, name, sizeof(name));
 	}
 
@@ -350,7 +360,9 @@ static bool cparser_parse_struct(CParser *p, bool is_union)
 		return false;
 	}
 
-	List *fields = ring_list_new_gc(p->ctx->ring_state, 0);
+	ParsedField *fields = NULL;
+	size_t field_count = 0;
+	size_t field_cap = 0;
 
 	while (!cparser_peek(p, "}")) {
 		cparser_skip_ws(p);
@@ -363,6 +375,9 @@ static bool cparser_parse_struct(CParser *p, bool is_union)
 			break;
 
 		char field_name[512] = "";
+		size_t bit_width = 0;
+		bool is_bitfield = false;
+		size_t array_count = 0;
 		cparser_skip_ws(p);
 
 		if (*p->pos == '(') {
@@ -383,29 +398,41 @@ static bool cparser_parse_struct(CParser *p, bool is_union)
 			if (strlen(field_type) < sizeof(field_type) - 2)
 				strcat(field_type, "*");
 		} else {
-			cparser_ident(p, field_name, sizeof(field_name));
+			if (isalpha((unsigned char)*p->pos) || *p->pos == '_') {
+				cparser_ident(p, field_name, sizeof(field_name));
+			}
 
 			cparser_skip_ws(p);
 			while (*p->pos == '[') {
+				p->pos++;
+				int64_t dim = 0;
+				bool have_dim = cparser_number(p, &dim);
 				while (*p->pos && *p->pos != ']')
 					p->pos++;
 				if (*p->pos == ']')
 					p->pos++;
-				if (strlen(field_type) < sizeof(field_type) - 2)
-					strcat(field_type, "*");
+				if (have_dim && dim > 0) {
+					if (array_count == 0) {
+						array_count = (size_t)dim;
+					} else if ((size_t)dim <= SIZE_MAX / array_count) {
+						array_count *= (size_t)dim;
+					} else {
+						ffi_set_error(p->ctx, "Array dimension overflow in struct field '%s'",
+									  field_name);
+						free(fields);
+						return false;
+					}
+				}
+				cparser_skip_ws(p);
 			}
 
 			cparser_skip_ws(p);
 			if (*p->pos == ':') {
 				p->pos++;
-				int64_t bits;
-				cparser_number(p, &bits);
-				if (bits > 0) {
-					if (strlen(field_type) + 16 < sizeof(field_type)) {
-						char bw[32];
-						snprintf(bw, sizeof(bw), ":%lld", (long long)bits);
-						strcat(field_type, bw);
-					}
+				int64_t bits = 0;
+				if (cparser_number(p, &bits) && bits >= 0) {
+					is_bitfield = true;
+					bit_width = (size_t)bits;
 				}
 			}
 
@@ -414,26 +441,57 @@ static bool cparser_parse_struct(CParser *p, bool is_union)
 				p->pos++;
 		}
 
-		if (field_name[0] && field_type[0]) {
-			List *field = ring_list_newlist_gc(p->ctx->ring_state, fields);
-			ring_list_addstring_gc(p->ctx->ring_state, field, field_name);
-			ring_list_addstring_gc(p->ctx->ring_state, field, field_type);
+		if ((field_name[0] || is_bitfield) && field_type[0]) {
+			if (field_count >= field_cap) {
+				size_t new_cap = field_cap == 0 ? 8 : field_cap * 2;
+				ParsedField *tmp = (ParsedField *)realloc(fields, new_cap * sizeof(ParsedField));
+				if (!tmp) {
+					ffi_set_error(p->ctx, "Out of memory parsing struct/union");
+					free(fields);
+					return false;
+				}
+				fields = tmp;
+				field_cap = new_cap;
+			}
+			ParsedField *pf = &fields[field_count++];
+			memset(pf, 0, sizeof(*pf));
+			memcpy(pf->name, field_name, sizeof(pf->name));
+			memcpy(pf->type, field_type, sizeof(pf->type));
+			pf->bit_width = bit_width;
+			pf->is_bitfield = is_bitfield;
+			pf->array_count = array_count;
 		}
 	}
 
 	cparser_match_exact(p, "}");
 	cparser_skip_ws(p);
 
-	if (!name[0] && (isalpha(*p->pos) || *p->pos == '_')) {
-		cparser_ident(p, name, sizeof(name));
+	if (isalpha((unsigned char)*p->pos) || *p->pos == '_') {
+		if (!name[0])
+			cparser_ident(p, name, sizeof(name));
+		else if (is_typedef)
+			cparser_ident(p, alias, sizeof(alias));
 	}
 
 	cparser_match_exact(p, ";");
 
 	if (name[0]) {
+		for (size_t i = 0; i < field_count; i++) {
+			if (!ffi_type_parse(p->ctx, fields[i].type)) {
+				ffi_set_error(p->ctx, "Unknown field type '%s' for field '%s'", fields[i].type,
+							  fields[i].name);
+				free(fields);
+				return false;
+			}
+		}
 		if (is_union) {
 			FFI_UnionType *ut =
 				(FFI_UnionType *)ring_state_malloc(p->ctx->ring_state, sizeof(FFI_UnionType));
+			if (!ut) {
+				free(fields);
+				ffi_set_error(p->ctx, "Out of memory allocating union");
+				return false;
+			}
 			memset(ut, 0, sizeof(FFI_UnionType));
 			ring_list_addcustomringpointer_gc(p->ctx->ring_state, p->ctx->gc_list, ut,
 											  ffi_gc_free_union_type);
@@ -441,55 +499,57 @@ static bool cparser_parse_struct(CParser *p, bool is_union)
 			if (ut->name)
 				strcpy(ut->name, name);
 
-			int fcount = ring_list_getsize(fields);
-			for (int i = 1; i <= fcount; i++) {
-				List *fdef = ring_list_getlist(fields, i);
-				const char *fname = ring_list_getstring(fdef, 1);
-				const char *ftype = ring_list_getstring(fdef, 2);
-				FFI_Type *type = ffi_type_parse(p->ctx, ftype);
+			for (size_t i = 0; i < field_count; i++) {
+				FFI_Type *type = ffi_type_parse(p->ctx, fields[i].type);
 				if (type) {
-					ffi_union_add_field(p->ctx, ut, fname, type);
+					ffi_union_add_field(p->ctx, ut, fields[i].name, type, fields[i].array_count);
 				}
 			}
-			ut->size = FFI_ALIGN(ut->size, ut->alignment);
-			ring_hashtable_newpointer_gc(p->ctx->ring_state, p->ctx->unions, name, ut);
+			ffi_union_finalize(p->ctx, ut);
+			if (is_typedef) {
+				const char *td_name = alias[0] ? alias : name;
+				FFI_Type *td_type = ffi_type_parse(p->ctx, name);
+				if (td_type)
+					ffi_ht_set_ptr(p->ctx, p->ctx->typedefs, td_name, td_type);
+			}
 			ring_list_addpointer_gc(p->ctx->ring_state, p->result_list, ut);
 			p->decl_count++;
 		} else {
 			FFI_StructType *st = ffi_struct_define(p->ctx, name);
-			int fcount = ring_list_getsize(fields);
-			for (int i = 1; i <= fcount; i++) {
-				List *fdef = ring_list_getlist(fields, i);
-				const char *fname = ring_list_getstring(fdef, 1);
-				const char *ftype_raw = ring_list_getstring(fdef, 2);
-				size_t bw = 0;
-				char ftype_buf[512];
-				strncpy(ftype_buf, ftype_raw, sizeof(ftype_buf) - 1);
-				ftype_buf[sizeof(ftype_buf) - 1] = '\0';
-				char *colon = strchr(ftype_buf, ':');
-				if (colon) {
-					bw = (size_t)strtoull(colon + 1, NULL, 10);
-					*colon = '\0';
-				}
-				FFI_Type *type = ffi_type_parse(p->ctx, ftype_buf);
+			if (!st) {
+				free(fields);
+				ffi_set_error(p->ctx, "Out of memory allocating struct");
+				return false;
+			}
+			for (size_t i = 0; i < field_count; i++) {
+				FFI_Type *type = ffi_type_parse(p->ctx, fields[i].type);
 				if (type) {
-					ffi_struct_add_field(p->ctx, st, fname, type, bw);
+					ffi_struct_add_field_full(p->ctx, st, fields[i].name, type, fields[i].bit_width,
+											  fields[i].is_bitfield, fields[i].array_count);
 				}
 			}
 			ffi_struct_finalize(p->ctx, st);
+			if (is_typedef) {
+				const char *td_name = alias[0] ? alias : name;
+				FFI_Type *td_type = ffi_type_parse(p->ctx, name);
+				if (td_type)
+					ffi_ht_set_ptr(p->ctx, p->ctx->typedefs, td_name, td_type);
+			}
 			ring_list_addpointer_gc(p->ctx->ring_state, p->result_list, st);
 			p->decl_count++;
 		}
 	}
 
+	free(fields);
 	return true;
 }
 
-static bool cparser_parse_enum(CParser *p)
+static bool cparser_parse_enum(CParser *p, bool is_typedef)
 {
 	char name[512] = "";
+	char alias[512] = "";
 	cparser_skip_ws(p);
-	if (isalpha(*p->pos) || *p->pos == '_') {
+	if (isalpha((unsigned char)*p->pos) || *p->pos == '_') {
 		cparser_ident(p, name, sizeof(name));
 	}
 
@@ -497,7 +557,9 @@ static bool cparser_parse_enum(CParser *p)
 	if (!cparser_match_exact(p, "{"))
 		return false;
 
-	List *consts = ring_list_new_gc(p->ctx->ring_state, 0);
+	FFI_EnumConst *head = NULL;
+	FFI_EnumConst *tail = NULL;
+	int const_count = 0;
 	int64_t next_val = 0;
 
 	while (!cparser_peek(p, "}")) {
@@ -515,9 +577,21 @@ static bool cparser_parse_enum(CParser *p)
 			cparser_number(p, &val);
 		}
 
-		List *c = ring_list_newlist_gc(p->ctx->ring_state, consts);
-		ring_list_addstring_gc(p->ctx->ring_state, c, const_name);
-		ring_list_adddouble_gc(p->ctx->ring_state, c, (double)val);
+		FFI_EnumConst *ec =
+			(FFI_EnumConst *)ring_state_malloc(p->ctx->ring_state, sizeof(FFI_EnumConst));
+		if (ec) {
+			memset(ec, 0, sizeof(FFI_EnumConst));
+			ec->name = ring_state_malloc(p->ctx->ring_state, strlen(const_name) + 1);
+			if (ec->name)
+				strcpy(ec->name, const_name);
+			ec->value = val;
+			if (!head)
+				head = ec;
+			else
+				tail->next = ec;
+			tail = ec;
+			const_count++;
+		}
 
 		next_val = val + 1;
 		cparser_skip_ws(p);
@@ -527,8 +601,11 @@ static bool cparser_parse_enum(CParser *p)
 	cparser_match_exact(p, "}");
 	cparser_skip_ws(p);
 
-	if (!name[0] && (isalpha(*p->pos) || *p->pos == '_')) {
-		cparser_ident(p, name, sizeof(name));
+	if (isalpha((unsigned char)*p->pos) || *p->pos == '_') {
+		if (!name[0])
+			cparser_ident(p, name, sizeof(name));
+		else if (is_typedef)
+			cparser_ident(p, alias, sizeof(alias));
 	}
 
 	cparser_match_exact(p, ";");
@@ -536,41 +613,45 @@ static bool cparser_parse_enum(CParser *p)
 	if (name[0]) {
 		FFI_EnumType *et =
 			(FFI_EnumType *)ring_state_malloc(p->ctx->ring_state, sizeof(FFI_EnumType));
+		if (!et) {
+			FFI_EnumConst *ec = head;
+			while (ec) {
+				FFI_EnumConst *next = ec->next;
+				if (ec->name)
+					ring_state_free(p->ctx->ring_state, ec->name);
+				ring_state_free(p->ctx->ring_state, ec);
+				ec = next;
+			}
+			ffi_set_error(p->ctx, "Out of memory allocating enum");
+			return false;
+		}
 		memset(et, 0, sizeof(FFI_EnumType));
 		ring_list_addcustomringpointer_gc(p->ctx->ring_state, p->ctx->gc_list, et,
 										  ffi_gc_free_enum);
 		et->name = ring_state_malloc(p->ctx->ring_state, strlen(name) + 1);
 		if (et->name)
 			strcpy(et->name, name);
+		et->constants = head;
+		et->const_count = const_count;
 
-		int ccount = ring_list_getsize(consts);
-		for (int i = 1; i <= ccount; i++) {
-			List *cdef = ring_list_getlist(consts, i);
-			const char *cname = ring_list_getstring(cdef, 1);
-			int64_t cval = (int64_t)ring_list_getdouble(cdef, 2);
-
-			FFI_EnumConst *ec =
-				(FFI_EnumConst *)ring_state_malloc(p->ctx->ring_state, sizeof(FFI_EnumConst));
-			memset(ec, 0, sizeof(FFI_EnumConst));
-			ec->name = ring_state_malloc(p->ctx->ring_state, strlen(cname) + 1);
-			if (ec->name)
-				strcpy(ec->name, cname);
-			ec->value = cval;
-
-			if (!et->constants) {
-				et->constants = ec;
-			} else {
-				FFI_EnumConst *last = et->constants;
-				while (last->next)
-					last = last->next;
-				last->next = ec;
-			}
-			et->const_count++;
+		ffi_ht_set_ptr(p->ctx, p->ctx->enums, name, et);
+		if (is_typedef) {
+			const char *td_name = alias[0] ? alias : name;
+			FFI_Type *td_type = ffi_type_parse(p->ctx, name);
+			if (td_type)
+				ffi_ht_set_ptr(p->ctx, p->ctx->typedefs, td_name, td_type);
 		}
-
-		ring_hashtable_newpointer_gc(p->ctx->ring_state, p->ctx->enums, name, et);
 		ring_list_addpointer_gc(p->ctx->ring_state, p->result_list, et);
 		p->decl_count++;
+	} else {
+		FFI_EnumConst *ec = head;
+		while (ec) {
+			FFI_EnumConst *next = ec->next;
+			if (ec->name)
+				ring_state_free(p->ctx->ring_state, ec->name);
+			ring_state_free(p->ctx->ring_state, ec);
+			ec = next;
+		}
 	}
 
 	return true;
@@ -581,7 +662,7 @@ static bool cparser_parse_typedef(CParser *p)
 	char *save = p->pos;
 
 	if (cparser_match(p, "struct")) {
-		if (cparser_peek(p, "{") || (isalpha(*p->pos) || *p->pos == '_')) {
+		if (cparser_peek(p, "{") || (isalpha((unsigned char)*p->pos) || *p->pos == '_')) {
 			char sname[512] = "";
 			if (!cparser_peek(p, "{")) {
 				cparser_ident(p, sname, sizeof(sname));
@@ -589,14 +670,14 @@ static bool cparser_parse_typedef(CParser *p)
 			if (cparser_peek(p, "{")) {
 				p->pos = save;
 				cparser_match(p, "struct");
-				cparser_parse_struct(p, false);
-				return true;
+				return cparser_parse_struct(p, false, true);
 			}
 		}
 	}
 
+	p->pos = save;
 	if (cparser_match(p, "union")) {
-		if (cparser_peek(p, "{") || (isalpha(*p->pos) || *p->pos == '_')) {
+		if (cparser_peek(p, "{") || (isalpha((unsigned char)*p->pos) || *p->pos == '_')) {
 			char uname[512] = "";
 			if (!cparser_peek(p, "{")) {
 				cparser_ident(p, uname, sizeof(uname));
@@ -604,14 +685,14 @@ static bool cparser_parse_typedef(CParser *p)
 			if (cparser_peek(p, "{")) {
 				p->pos = save;
 				cparser_match(p, "union");
-				cparser_parse_struct(p, true);
-				return true;
+				return cparser_parse_struct(p, true, true);
 			}
 		}
 	}
 
+	p->pos = save;
 	if (cparser_match(p, "enum")) {
-		if (cparser_peek(p, "{") || (isalpha(*p->pos) || *p->pos == '_')) {
+		if (cparser_peek(p, "{") || (isalpha((unsigned char)*p->pos) || *p->pos == '_')) {
 			char ename[512] = "";
 			if (!cparser_peek(p, "{")) {
 				cparser_ident(p, ename, sizeof(ename));
@@ -619,8 +700,7 @@ static bool cparser_parse_typedef(CParser *p)
 			if (cparser_peek(p, "{")) {
 				p->pos = save;
 				cparser_match(p, "enum");
-				cparser_parse_enum(p);
-				return true;
+				return cparser_parse_enum(p, true);
 			}
 		}
 	}
@@ -644,7 +724,8 @@ static bool cparser_parse_typedef(CParser *p)
 			cparser_skip_attributes(p);
 		}
 		char alias[512];
-		cparser_ident(p, alias, sizeof(alias));
+		if (!cparser_ident(p, alias, sizeof(alias)))
+			return false;
 		while (*p->pos && *p->pos != ')')
 			p->pos++;
 		if (*p->pos == ')')
@@ -656,7 +737,7 @@ static bool cparser_parse_typedef(CParser *p)
 
 		FFI_Type *t = ffi_type_parse(p->ctx, base_type);
 		if (t) {
-			ring_hashtable_newpointer_gc(p->ctx->ring_state, p->ctx->type_cache, alias, t);
+			ffi_ht_set_ptr(p->ctx, p->ctx->typedefs, alias, t);
 		}
 		/* The convention belonged to the typedef, not a callable */
 		p->pending_abi = FFI_DEFAULT_ABI;
@@ -682,7 +763,7 @@ static bool cparser_parse_typedef(CParser *p)
 
 	FFI_Type *t = ffi_type_parse(p->ctx, base_type);
 	if (t) {
-		ring_hashtable_newpointer_gc(p->ctx->ring_state, p->ctx->type_cache, alias, t);
+		ffi_ht_set_ptr(p->ctx, p->ctx->typedefs, alias, t);
 	}
 	p->decl_count++;
 
@@ -700,6 +781,7 @@ static bool cparser_parse_function(CParser *p)
 
 	cparser_skip_attributes(p);
 
+	char func_name[512] = "";
 	if (*p->pos == '(') {
 		p->pos++;
 		cparser_skip_attributes(p);
@@ -709,18 +791,17 @@ static bool cparser_parse_function(CParser *p)
 			p->pos++;
 			cparser_skip_attributes(p);
 		}
-		char func_name[512];
-		cparser_ident(p, func_name, sizeof(func_name));
+		if (!cparser_ident(p, func_name, sizeof(func_name)))
+			return false;
 		while (*p->pos && *p->pos != ')')
 			p->pos++;
 		if (*p->pos == ')')
 			p->pos++;
 		cparser_skip_ws(p);
-	}
-
-	char func_name[512];
-	if (!cparser_ident(p, func_name, sizeof(func_name))) {
-		return false;
+	} else {
+		if (!cparser_ident(p, func_name, sizeof(func_name))) {
+			return false;
+		}
 	}
 
 	cparser_skip_ws(p);
@@ -732,18 +813,22 @@ static bool cparser_parse_function(CParser *p)
 	if (!ret_ffi)
 		return false;
 
-	FFI_Type *params[64];
+	FFI_Type *params_stack[16];
+	FFI_Type **params = params_stack;
 	int param_count = 0;
+	int param_cap = 16;
+	bool params_heap = false;
 	bool is_variadic = false;
 
 	cparser_skip_ws(p);
+	char *void_save = p->pos;
 	if (cparser_match(p, "void")) {
 		cparser_skip_ws(p);
 		if (*p->pos == ')') {
 			p->pos++;
 			goto finish_func;
 		}
-		p->pos -= 4;
+		p->pos = void_save;
 	}
 
 	while (*p->pos && *p->pos != ')') {
@@ -751,11 +836,19 @@ static bool cparser_parse_function(CParser *p)
 
 		if (cparser_match_exact(p, "...")) {
 			is_variadic = true;
+			cparser_skip_ws(p);
 			break;
 		}
 
 		char ptype[512];
 		cparser_type(p, ptype, sizeof(ptype));
+		if (!ptype[0]) {
+			ffi_set_error(p->ctx, "Invalid parameter type in function '%s'", func_name);
+			if (params_heap)
+				free(params);
+			p->pending_abi = FFI_DEFAULT_ABI;
+			return false;
+		}
 
 		cparser_skip_ws(p);
 		if (*p->pos == '(') {
@@ -764,20 +857,27 @@ static bool cparser_parse_function(CParser *p)
 			while (*p->pos == '*')
 				p->pos++;
 			char pname[512];
-			cparser_ident(p, pname, sizeof(pname));
+			if (isalpha((unsigned char)*p->pos) || *p->pos == '_')
+				cparser_ident(p, pname, sizeof(pname));
 			while (*p->pos && *p->pos != ')')
 				p->pos++;
 			if (*p->pos == ')')
 				p->pos++;
 			cparser_skip_ws(p);
 			if (*p->pos == '(') {
-				while (*p->pos && *p->pos != ')')
+				int depth = 0;
+				do {
+					if (*p->pos == '(')
+						depth++;
+					else if (*p->pos == ')')
+						depth--;
+					else if (*p->pos == '\0')
+						break;
 					p->pos++;
-				if (*p->pos == ')')
-					p->pos++;
+				} while (depth > 0);
 			}
 			strcpy(ptype, "void*");
-		} else if (isalpha(*p->pos) || *p->pos == '_') {
+		} else if (isalpha((unsigned char)*p->pos) || *p->pos == '_') {
 			char pname[512];
 			cparser_ident(p, pname, sizeof(pname));
 		}
@@ -792,11 +892,32 @@ static bool cparser_parse_function(CParser *p)
 				strcat(ptype, "*");
 		}
 
-		if (ptype[0] && param_count < 64) {
-			params[param_count] = ffi_type_parse(p->ctx, ptype);
-			if (params[param_count])
-				param_count++;
+		FFI_Type *pt = ffi_type_parse(p->ctx, ptype);
+		if (!pt) {
+			if (params_heap)
+				free(params);
+			p->pending_abi = FFI_DEFAULT_ABI;
+			return false;
 		}
+
+		if (param_count >= param_cap) {
+			int new_cap = param_cap * 2;
+			FFI_Type **new_params = (FFI_Type **)malloc(sizeof(FFI_Type *) * (size_t)new_cap);
+			if (!new_params) {
+				if (params_heap)
+					free(params);
+				ffi_set_error(p->ctx, "Out of memory parsing parameters for '%s'", func_name);
+				p->pending_abi = FFI_DEFAULT_ABI;
+				return false;
+			}
+			memcpy(new_params, params, sizeof(FFI_Type *) * (size_t)param_count);
+			if (params_heap)
+				free(params);
+			params = new_params;
+			param_cap = new_cap;
+			params_heap = true;
+		}
+		params[param_count++] = pt;
 
 		cparser_skip_ws(p);
 		cparser_match_exact(p, ",");
@@ -809,6 +930,8 @@ finish_func:
 	cparser_match_exact(p, ";");
 
 	if (!p->lib) {
+		if (params_heap)
+			free(params);
 		p->decl_count++;
 		p->pending_abi = FFI_DEFAULT_ABI;
 		return true;
@@ -816,18 +939,34 @@ finish_func:
 
 	void *fptr = ffi_library_symbol(p->lib, func_name);
 	if (!fptr) {
+		if (params_heap)
+			free(params);
 		p->decl_count++;
+		p->pending_abi = FFI_DEFAULT_ABI;
 		return true;
 	}
 
 	if (is_variadic) {
 		FFI_Function *func =
 			(FFI_Function *)ring_state_malloc(p->ctx->ring_state, sizeof(FFI_Function));
+		if (!func) {
+			if (params_heap)
+				free(params);
+			p->pending_abi = FFI_DEFAULT_ABI;
+			return false;
+		}
 		memset(func, 0, sizeof(FFI_Function));
 		func->func_ptr = fptr;
 
 		FFI_FuncType *ft =
 			(FFI_FuncType *)ring_state_malloc(p->ctx->ring_state, sizeof(FFI_FuncType));
+		if (!ft) {
+			ring_state_free(p->ctx->ring_state, func);
+			if (params_heap)
+				free(params);
+			p->pending_abi = FFI_DEFAULT_ABI;
+			return false;
+		}
 		memset(ft, 0, sizeof(FFI_FuncType));
 		ft->return_type = ret_ffi;
 		ft->param_count = param_count;
@@ -836,13 +975,21 @@ finish_func:
 		if (param_count > 0) {
 			ft->param_types = (FFI_Type **)ring_state_malloc(p->ctx->ring_state,
 															 sizeof(FFI_Type *) * param_count);
+			if (!ft->param_types) {
+				ring_state_free(p->ctx->ring_state, ft);
+				ring_state_free(p->ctx->ring_state, func);
+				if (params_heap)
+					free(params);
+				p->pending_abi = FFI_DEFAULT_ABI;
+				return false;
+			}
 			for (int i = 0; i < param_count; i++)
 				ft->param_types[i] = params[i];
 		}
 		func->type = ft;
 
 		for (int i = 0; func_name[i]; i++)
-			func_name[i] = tolower((unsigned char)func_name[i]);
+			func_name[i] = (char)tolower((unsigned char)func_name[i]);
 		cdef_funcs_set(p->ctx, func_name, func);
 
 		ring_list_addpointer_gc(p->ctx->ring_state, p->result_list, func);
@@ -851,32 +998,26 @@ finish_func:
 		p->decl_count++;
 		p->pending_abi = FFI_DEFAULT_ABI;
 	} else {
-		FFI_Type **pcopy = NULL;
-		if (param_count > 0) {
-			pcopy = (FFI_Type **)ring_state_malloc(p->ctx->ring_state,
-												   sizeof(FFI_Type *) * param_count);
-			for (int i = 0; i < param_count; i++)
-				pcopy[i] = params[i];
-		}
 		ffi_abi func_abi = p->pending_abi;
 		p->pending_abi = FFI_DEFAULT_ABI;
 		FFI_Function *func =
-			ffi_function_create(p->ctx, fptr, ret_ffi, pcopy, param_count, func_abi);
+			ffi_function_create(p->ctx, fptr, ret_ffi, param_count > 0 ? params : NULL, param_count,
+								func_abi);
 		if (func) {
 			ring_list_addpointer_gc(p->ctx->ring_state, p->result_list, func);
 			ring_list_addcustomringpointer_gc(p->ctx->ring_state, p->ctx->gc_list, func,
 											  ffi_gc_free_func);
 			for (int i = 0; func_name[i]; i++)
-				func_name[i] = tolower((unsigned char)func_name[i]);
+				func_name[i] = (char)tolower((unsigned char)func_name[i]);
 			cdef_funcs_set(p->ctx, func_name, func);
 			p->decl_count++;
 		} else {
 			p->decl_count++;
-			if (pcopy)
-				ring_state_free(p->ctx->ring_state, pcopy);
 		}
 	}
 
+	if (params_heap)
+		free(params);
 	return true;
 }
 
@@ -903,7 +1044,7 @@ static void cparser_parse(CParser *p)
 		}
 
 		if (cparser_match(p, "struct")) {
-			if (cparser_peek(p, "{") || (isalpha(*p->pos) || *p->pos == '_')) {
+			if (cparser_peek(p, "{") || (isalpha((unsigned char)*p->pos) || *p->pos == '_')) {
 				char sname[512] = "";
 				char *before_name = p->pos;
 				if (!cparser_peek(p, "{")) {
@@ -913,7 +1054,8 @@ static void cparser_parse(CParser *p)
 					break;
 				if (cparser_peek(p, "{")) {
 					p->pos = before_name;
-					cparser_parse_struct(p, false);
+					if (!cparser_parse_struct(p, false, false) && p->ctx->error_msg[0] != '\0')
+						break;
 					continue;
 				}
 			}
@@ -921,7 +1063,7 @@ static void cparser_parse(CParser *p)
 		}
 
 		if (cparser_match(p, "union")) {
-			if (cparser_peek(p, "{") || (isalpha(*p->pos) || *p->pos == '_')) {
+			if (cparser_peek(p, "{") || (isalpha((unsigned char)*p->pos) || *p->pos == '_')) {
 				char uname[512] = "";
 				char *before_name = p->pos;
 				if (!cparser_peek(p, "{")) {
@@ -931,7 +1073,8 @@ static void cparser_parse(CParser *p)
 					break;
 				if (cparser_peek(p, "{")) {
 					p->pos = before_name;
-					cparser_parse_struct(p, true);
+					if (!cparser_parse_struct(p, true, false) && p->ctx->error_msg[0] != '\0')
+						break;
 					continue;
 				}
 			}
@@ -939,7 +1082,7 @@ static void cparser_parse(CParser *p)
 		}
 
 		if (cparser_match(p, "enum")) {
-			if (cparser_peek(p, "{") || (isalpha(*p->pos) || *p->pos == '_')) {
+			if (cparser_peek(p, "{") || (isalpha((unsigned char)*p->pos) || *p->pos == '_')) {
 				char ename[512] = "";
 				char *before_name = p->pos;
 				if (!cparser_peek(p, "{")) {
@@ -949,7 +1092,7 @@ static void cparser_parse(CParser *p)
 					break;
 				if (cparser_peek(p, "{")) {
 					p->pos = before_name;
-					cparser_parse_enum(p);
+					cparser_parse_enum(p, false);
 					continue;
 				}
 			}
@@ -983,6 +1126,10 @@ RING_FUNC(ring_cffi_cdef)
 	}
 
 	FFI_Context *ctx = get_or_create_context(pPointer);
+	if (!ctx) {
+		RING_API_ERROR("Out of memory creating FFI context");
+		return;
+	}
 	FFI_Library *lib = NULL;
 
 	if (RING_API_ISCPOINTER(1)) {
@@ -1006,10 +1153,14 @@ RING_FUNC(ring_cffi_cdef)
 RING_FUNC(ring_cffi_bind)
 {
 	FFI_Context *ctx = get_or_create_context(pPointer);
+	if (!ctx) {
+		RING_API_ERROR("Out of memory creating FFI context");
+		return;
+	}
 	VM *vm = (VM *)pPointer;
 
 	if (RING_API_PARACOUNT == 0) {
-		if (!ctx || !ctx->cdef_funcs) {
+		if (!ctx->cdef_funcs) {
 			RING_API_ERROR("ffi_bind: no FFI context or no cdef declarations");
 			return;
 		}
@@ -1019,13 +1170,17 @@ RING_FUNC(ring_cffi_bind)
 			while (item) {
 				if (item->nItemType == RING_HASHITEMTYPE_POINTER && item->cKey) {
 					FFI_Function *func = (FFI_Function *)item->HashValue.pValue;
-					if (func && (func->cif_prepared || (func->type && func->type->is_variadic))) {
+					if (func && !func->bound &&
+						(func->cif_prepared || (func->type && func->type->is_variadic))) {
 						void *trampoline = ffi_create_trampoline(ctx, func);
 						if (trampoline) {
 							char *lower_name = ffi_lowerdup(ctx, item->cKey);
-							ring_vm_funcregister2(vm->pRingState, lower_name,
-												  (void (*)(void *))trampoline);
-							count++;
+							if (lower_name) {
+								ring_vm_funcregister2(vm->pRingState, lower_name,
+													  (void (*)(void *))trampoline);
+								func->bound = true;
+								count++;
+							}
 						}
 					}
 				}
@@ -1129,6 +1284,7 @@ RING_FUNC(ring_cffi_bind)
 	}
 
 	ring_vm_funcregister2(vm->pRingState, lower_name, (void (*)(void *))trampoline);
+	func->bound = true;
 
 	RING_API_RETNUMBER(1);
 }

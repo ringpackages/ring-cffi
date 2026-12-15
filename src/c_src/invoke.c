@@ -6,52 +6,199 @@
 
 #include "ring_cffi_internal.h"
 
+void ffi_temp_init(FFI_TempAllocs *t)
+{
+	memset(t, 0, sizeof(*t));
+}
+
+bool ffi_temp_push(FFI_Context *ctx, FFI_TempAllocs *t, void *ptr, size_t size)
+{
+	if (!ptr)
+		return false;
+	size_t stack_max = sizeof(t->stack) / sizeof(t->stack[0]);
+	if (t->count < stack_max) {
+		t->stack[t->count] = ptr;
+		t->stack_sizes[t->count] = size;
+		t->count++;
+		return true;
+	}
+	size_t heap_count = t->count - stack_max;
+	if (heap_count >= t->cap) {
+		size_t new_cap = t->cap == 0 ? 16 : t->cap * 2;
+		void **new_arr = (void **)ring_state_malloc(ctx->ring_state, sizeof(void *) * new_cap);
+		size_t *new_sizes =
+			(size_t *)ring_state_malloc(ctx->ring_state, sizeof(size_t) * new_cap);
+		if (!new_arr || !new_sizes) {
+			if (new_arr)
+				ring_state_free(ctx->ring_state, new_arr);
+			if (new_sizes)
+				ring_state_free(ctx->ring_state, new_sizes);
+			return false;
+		}
+		if (t->heap && heap_count > 0)
+			memcpy(new_arr, t->heap, sizeof(void *) * heap_count);
+		if (t->heap_sizes && heap_count > 0)
+			memcpy(new_sizes, t->heap_sizes, sizeof(size_t) * heap_count);
+		if (t->heap)
+			ring_state_free(ctx->ring_state, t->heap);
+		if (t->heap_sizes)
+			ring_state_free(ctx->ring_state, t->heap_sizes);
+		t->heap = new_arr;
+		t->heap_sizes = new_sizes;
+		t->cap = new_cap;
+	}
+	t->heap[heap_count] = ptr;
+	t->heap_sizes[heap_count] = size;
+	t->count++;
+	return true;
+}
+
+void ffi_temp_free_all(FFI_Context *ctx, FFI_TempAllocs *t)
+{
+	size_t stack_max = sizeof(t->stack) / sizeof(t->stack[0]);
+	size_t stack_n = t->count < stack_max ? t->count : stack_max;
+	for (size_t i = 0; i < stack_n; i++)
+		ring_state_free(ctx->ring_state, t->stack[i]);
+	if (t->heap) {
+		size_t heap_n = t->count > stack_max ? (t->count - stack_max) : 0;
+		for (size_t i = 0; i < heap_n; i++)
+			ring_state_free(ctx->ring_state, t->heap[i]);
+		ring_state_free(ctx->ring_state, t->heap);
+	}
+	if (t->heap_sizes)
+		ring_state_free(ctx->ring_state, t->heap_sizes);
+	t->heap = NULL;
+	t->heap_sizes = NULL;
+	t->count = 0;
+	t->cap = 0;
+}
+
+static bool ffi_temp_range_contains(const void *ptr, size_t size, const void *ret_ptr)
+{
+	if (!ptr || !ret_ptr || size == 0)
+		return false;
+	uintptr_t base = (uintptr_t)ptr;
+	uintptr_t target = (uintptr_t)ret_ptr;
+	return target >= base && (target - base) < size;
+}
+
+void ffi_temp_pin_all(FFI_Context *ctx, FFI_TempAllocs *t)
+{
+	/* A pointer return may alias an argument buffer (strchr, strstr, ...).
+	   Keep the temp strings alive until the VM/context is torn down. */
+	size_t stack_max = sizeof(t->stack) / sizeof(t->stack[0]);
+	size_t stack_n = t->count < stack_max ? t->count : stack_max;
+	for (size_t i = 0; i < stack_n; i++) {
+		if (t->stack[i])
+			ring_list_addcustomringpointer_gc(ctx->ring_state, ctx->gc_list, t->stack[i],
+											  ffi_gc_free_ptr);
+	}
+	if (t->heap) {
+		size_t heap_n = t->count > stack_max ? (t->count - stack_max) : 0;
+		for (size_t i = 0; i < heap_n; i++) {
+			if (t->heap[i])
+				ring_list_addcustomringpointer_gc(ctx->ring_state, ctx->gc_list, t->heap[i],
+												  ffi_gc_free_ptr);
+		}
+		ring_state_free(ctx->ring_state, t->heap);
+	}
+	if (t->heap_sizes)
+		ring_state_free(ctx->ring_state, t->heap_sizes);
+	t->heap = NULL;
+	t->heap_sizes = NULL;
+	t->count = 0;
+	t->cap = 0;
+}
+
+void ffi_temp_free_or_pin(FFI_Context *ctx, FFI_TempAllocs *t, const void *ret_ptr)
+{
+	/* Free every temp string except the one the return pointer points into. */
+	size_t stack_max = sizeof(t->stack) / sizeof(t->stack[0]);
+	size_t stack_n = t->count < stack_max ? t->count : stack_max;
+	for (size_t i = 0; i < stack_n; i++) {
+		if (ffi_temp_range_contains(t->stack[i], t->stack_sizes[i], ret_ptr))
+			ring_list_addcustomringpointer_gc(ctx->ring_state, ctx->gc_list, t->stack[i],
+											  ffi_gc_free_ptr);
+		else
+			ring_state_free(ctx->ring_state, t->stack[i]);
+	}
+	if (t->heap) {
+		size_t heap_n = t->count > stack_max ? (t->count - stack_max) : 0;
+		for (size_t i = 0; i < heap_n; i++) {
+			if (ffi_temp_range_contains(t->heap[i], t->heap_sizes[i], ret_ptr))
+				ring_list_addcustomringpointer_gc(ctx->ring_state, ctx->gc_list, t->heap[i],
+												  ffi_gc_free_ptr);
+			else
+				ring_state_free(ctx->ring_state, t->heap[i]);
+		}
+		ring_state_free(ctx->ring_state, t->heap);
+	}
+	if (t->heap_sizes)
+		ring_state_free(ctx->ring_state, t->heap_sizes);
+	t->heap = NULL;
+	t->heap_sizes = NULL;
+	t->count = 0;
+	t->cap = 0;
+}
+
+static char *ffi_unescape_temp(FFI_Context *ctx, const char *str, FFI_TempAllocs *temps)
+{
+	char *unescaped = ffi_cstring_unescape(ctx->ring_state, str);
+	if (!unescaped)
+		return NULL;
+	if (!ffi_temp_push(ctx, temps, unescaped, strlen(str) + 1)) {
+		ring_state_free(ctx->ring_state, unescaped);
+		return NULL;
+	}
+	return unescaped;
+}
+
 int ffi_store_arg(FFI_Context *ctx, VM *pVM, List *aArgs, int i, int param_idx, FFI_Type *ptype,
-				  char *storage_ptr, ffi_type **out_ffi_type, size_t *out_size)
+				  char *storage_ptr, ffi_type **out_ffi_type, size_t *out_size,
+				  FFI_TempAllocs *temps, bool force_double)
 {
 	int is_num =
 		aArgs ? ring_list_isdouble(aArgs, i + 1) : ring_vm_api_isnumber((void *)pVM, param_idx);
 	int is_str =
 		aArgs ? ring_list_isstring(aArgs, i + 1) : ring_vm_api_isstring((void *)pVM, param_idx);
-	int is_ptr =
-		aArgs ? ring_list_islist(aArgs, i + 1) : ring_vm_api_iscpointer((void *)pVM, param_idx);
+	int is_ptr = 0;
+	if (aArgs) {
+		if (ring_list_islist(aArgs, i + 1)) {
+			List *argList = ring_list_getlist(aArgs, i + 1);
+			is_ptr = ring_list_iscpointerlist_gc(ctx->ring_state, argList);
+		}
+	} else {
+		is_ptr = ring_vm_api_iscpointer((void *)pVM, param_idx);
+	}
 
 	if (ptype && FFI_IS_POINTER_TYPE(ptype)) {
 		void *ptr_val = NULL;
 		const char *ptr_type = NULL;
 		if (aArgs) {
-			if (ring_list_islist(aArgs, i + 1)) {
+			if (is_ptr) {
 				List *argList = ring_list_getlist(aArgs, i + 1);
 				ptr_val = ring_list_getpointer(argList, RING_CPOINTER_POINTER);
 				ptr_type = ring_list_getstring(argList, RING_CPOINTER_TYPE);
-			} else if (ring_list_isstring(aArgs, i + 1)) {
-				char *unescaped =
-					ffi_cstring_unescape(ctx->ring_state, ring_list_getstring(aArgs, i + 1));
-				if (unescaped)
-					ring_list_addcustomringpointer_gc(ctx->ring_state, ctx->gc_list, unescaped,
-													  ffi_gc_free_ptr);
-				ptr_val = unescaped ? unescaped : (void *)ring_list_getstring(aArgs, i + 1);
-			} else if (ring_list_isdouble(aArgs, i + 1) && ring_list_getdouble(aArgs, i + 1) == 0) {
+			} else if (is_str) {
+				const char *raw = ring_list_getstring(aArgs, i + 1);
+				char *unescaped = ffi_unescape_temp(ctx, raw, temps);
+				ptr_val = unescaped ? unescaped : (void *)raw;
+			} else if (is_num && ring_list_getdouble(aArgs, i + 1) == 0) {
 				ptr_val = NULL;
 			} else {
 				ring_vm_error(pVM, "expected pointer argument");
 				return -1;
 			}
 		} else {
-			if (ring_vm_api_iscpointer((void *)pVM, param_idx)) {
+			if (is_ptr) {
 				List *argList = ring_vm_api_getlist((void *)pVM, param_idx);
 				ptr_val = ring_list_getpointer(argList, RING_CPOINTER_POINTER);
 				ptr_type = ring_list_getstring(argList, RING_CPOINTER_TYPE);
-			} else if (ring_vm_api_isstring((void *)pVM, param_idx)) {
-				char *unescaped = ffi_cstring_unescape(
-					ctx->ring_state, ring_vm_api_getstring((void *)pVM, param_idx));
-				if (unescaped)
-					ring_list_addcustomringpointer_gc(ctx->ring_state, ctx->gc_list, unescaped,
-													  ffi_gc_free_ptr);
-				ptr_val =
-					unescaped ? unescaped : (void *)ring_vm_api_getstring((void *)pVM, param_idx);
-			} else if (ring_vm_api_isnumber((void *)pVM, param_idx) &&
-					   ring_vm_api_getnumber((void *)pVM, param_idx) == 0) {
+			} else if (is_str) {
+				const char *raw = ring_vm_api_getstring((void *)pVM, param_idx);
+				char *unescaped = ffi_unescape_temp(ctx, raw, temps);
+				ptr_val = unescaped ? unescaped : (void *)raw;
+			} else if (is_num && ring_vm_api_getnumber((void *)pVM, param_idx) == 0) {
 				ptr_val = NULL;
 			} else {
 				ring_vm_error(pVM, "expected pointer argument");
@@ -74,13 +221,12 @@ int ffi_store_arg(FFI_Context *ctx, VM *pVM, List *aArgs, int i, int param_idx, 
 		   not a pointer. */
 		void *ptr_val = NULL;
 		if (aArgs) {
-			if (ring_list_islist(aArgs, i + 1)) {
+			if (is_ptr) {
 				List *argList = ring_list_getlist(aArgs, i + 1);
-				if (ring_list_ispointer(argList, RING_CPOINTER_POINTER))
-					ptr_val = ring_list_getpointer(argList, RING_CPOINTER_POINTER);
+				ptr_val = ring_list_getpointer(argList, RING_CPOINTER_POINTER);
 			}
 		} else {
-			if (ring_vm_api_iscpointer((void *)pVM, param_idx)) {
+			if (is_ptr) {
 				List *argList = ring_vm_api_getlist((void *)pVM, param_idx);
 				ptr_val = ring_list_getpointer(argList, RING_CPOINTER_POINTER);
 			}
@@ -107,7 +253,7 @@ int ffi_store_arg(FFI_Context *ctx, VM *pVM, List *aArgs, int i, int param_idx, 
 		if (aArgs) {
 			if (ring_list_islist(aArgs, i + 1)) {
 				List *argList = ring_list_getlist(aArgs, i + 1);
-				if (ring_list_ispointer(argList, RING_CPOINTER_POINTER)) {
+				if (is_ptr) {
 					ptr_val = ring_list_getpointer(argList, RING_CPOINTER_POINTER);
 				} else if (ring_list_getsize(argList) >= 2 && ring_list_isdouble(argList, 1) &&
 						   ring_list_isdouble(argList, 2)) {
@@ -117,7 +263,7 @@ int ffi_store_arg(FFI_Context *ctx, VM *pVM, List *aArgs, int i, int param_idx, 
 				}
 			}
 		} else {
-			if (ring_vm_api_iscpointer((void *)pVM, param_idx)) {
+			if (is_ptr) {
 				List *argList = ring_vm_api_getlist((void *)pVM, param_idx);
 				ptr_val = ring_list_getpointer(argList, RING_CPOINTER_POINTER);
 			} else if (ring_vm_api_islist((void *)pVM, param_idx)) {
@@ -153,7 +299,8 @@ int ffi_store_arg(FFI_Context *ctx, VM *pVM, List *aArgs, int i, int param_idx, 
 			ffi_write_typed_value(storage_ptr, ptype, val);
 			*out_size = ptype->size > 0 ? ptype->size : sizeof(int);
 		} else {
-			if (val == (double)(int)val && val >= -2147483648.0 && val <= 2147483647.0) {
+			if (!force_double && val == (double)(int)val && val >= -2147483648.0 &&
+				val <= 2147483647.0) {
 				*out_ffi_type = FFI_VARIADIC_INT_TYPE;
 				*(ffi_sarg *)storage_ptr = (ffi_sarg)(int)val;
 				*out_size = FFI_VARIADIC_INT_SIZE;
@@ -186,28 +333,18 @@ int ffi_store_arg(FFI_Context *ctx, VM *pVM, List *aArgs, int i, int param_idx, 
 			*out_size = sizeof(long double);
 			return 0;
 		} else if (ptype && ffi_is_64bit_int(ptype->kind)) {
-			if (ptype->kind == FFI_KIND_UINT64 || ptype->kind == FFI_KIND_ULONGLONG ||
-				(ptype->kind == FFI_KIND_SIZE_T && sizeof(size_t) == 8) ||
-				(ptype->kind == FFI_KIND_UINTPTR_T && sizeof(uintptr_t) == 8) ||
-				(ptype->kind == FFI_KIND_ULONG && sizeof(unsigned long) == 8)) {
-				*(uint64_t *)storage_ptr = (uint64_t)strtoull(str, NULL, 10);
-			} else {
-				*(int64_t *)storage_ptr = (int64_t)strtoll(str, NULL, 10);
+			if (!ffi_parse_i64(str, storage_ptr, ffi_is_unsigned_64bit_int(ptype->kind))) {
+				ring_vm_error(pVM, "invalid or out-of-range 64-bit integer string value");
+				return -1;
 			}
 			*out_size = ptype->size;
 		} else if (ptype && FFI_IS_POINTER_TYPE(ptype)) {
-			char *unescaped = ffi_cstring_unescape(ctx->ring_state, str);
-			if (unescaped)
-				ring_list_addcustomringpointer_gc(ctx->ring_state, ctx->gc_list, unescaped,
-												  ffi_gc_free_ptr);
+			char *unescaped = ffi_unescape_temp(ctx, str, temps);
 			*(const char **)storage_ptr = unescaped ? unescaped : str;
 			*out_size = sizeof(void *);
 		} else if (!ptype) {
 			*out_ffi_type = &ffi_type_pointer;
-			char *unescaped = ffi_cstring_unescape(ctx->ring_state, str);
-			if (unescaped)
-				ring_list_addcustomringpointer_gc(ctx->ring_state, ctx->gc_list, unescaped,
-												  ffi_gc_free_ptr);
+			char *unescaped = ffi_unescape_temp(ctx, str, temps);
 			*(const char **)storage_ptr = unescaped ? unescaped : str;
 			*out_size = sizeof(void *);
 		} else {
@@ -251,8 +388,23 @@ int ffi_store_arg(FFI_Context *ctx, VM *pVM, List *aArgs, int i, int param_idx, 
 	return -1;
 }
 
+#if defined(_MSC_VER)
+#define FFI_ALIGN16 __declspec(align(16))
+#elif defined(__GNUC__) || defined(__clang__)
+#define FFI_ALIGN16 __attribute__((aligned(16)))
+#elif defined(__STDC_VERSION__) && __STDC_VERSION__ >= 201112L
+#define FFI_ALIGN16 _Alignas(16)
+#else
+#define FFI_ALIGN16
+#endif
+
 int ffi_call_function(FFI_Context *ctx, VM *pVM, FFI_Function *func, List *aArgs, int api_offset)
 {
+	if (!func || !func->type || !func->type->return_type) {
+		ring_vm_error(pVM, "invalid function definition");
+		return -1;
+	}
+
 	int fixed_count = func->type->param_count;
 
 	int arg_count;
@@ -268,14 +420,22 @@ int ffi_call_function(FFI_Context *ctx, VM *pVM, FFI_Function *func, List *aArgs
 		return -1;
 	}
 
+	FFI_TempAllocs temps;
+	ffi_temp_init(&temps);
+
+	FFI_ALIGN16 unsigned char stack_storage[256];
+	void *stack_values[16];
 	void **arg_values = NULL;
 	void *arg_storage = NULL;
+	bool heap_storage = false;
+	bool heap_values = false;
 
 	if (arg_count > 0) {
 		size_t storage_size = 0;
 		for (int i = 0; i < arg_count; i++) {
 			FFI_Type *ptype = func->type->param_types[i];
-			storage_size = FFI_ALIGN(storage_size, ptype->alignment > 0 ? ptype->alignment : 1);
+			size_t align = ptype->alignment > 0 ? ptype->alignment : 1;
+			storage_size = FFI_ALIGN(storage_size, align);
 			if (FFI_IS_POINTER_TYPE(ptype)) {
 				storage_size += sizeof(void *);
 				storage_size = FFI_ALIGN(storage_size, 16);
@@ -285,16 +445,24 @@ int ffi_call_function(FFI_Context *ctx, VM *pVM, FFI_Function *func, List *aArgs
 		}
 		storage_size = FFI_ALIGN(storage_size, 16);
 
-		arg_storage = ring_state_calloc(ctx->ring_state, 1, storage_size);
-		arg_values = (void **)ring_state_malloc(ctx->ring_state, sizeof(void *) * arg_count);
+		if (storage_size <= sizeof(stack_storage)) {
+			memset(stack_storage, 0, storage_size);
+			arg_storage = stack_storage;
+		} else {
+			arg_storage = ring_state_calloc(ctx->ring_state, 1, storage_size);
+			heap_storage = true;
+		}
+
+		if (arg_count <= 16) {
+			arg_values = stack_values;
+		} else {
+			arg_values = (void **)ring_state_malloc(ctx->ring_state, sizeof(void *) * arg_count);
+			heap_values = true;
+		}
 
 		if (!arg_storage || !arg_values) {
 			ring_vm_error(pVM, "out of memory");
-			if (arg_storage)
-				ring_state_free(ctx->ring_state, arg_storage);
-			if (arg_values)
-				ring_state_free(ctx->ring_state, arg_values);
-			return -1;
+			goto cleanup;
 		}
 
 		size_t current_offset = 0;
@@ -310,7 +478,7 @@ int ffi_call_function(FFI_Context *ctx, VM *pVM, FFI_Function *func, List *aArgs
 			ffi_type *unused_ffi_type = NULL;
 			size_t wrote = 0;
 			if (ffi_store_arg(ctx, pVM, aArgs, i, param_idx, ptype, storage_ptr, &unused_ffi_type,
-							  &wrote) < 0)
+							  &wrote, &temps, false) < 0)
 				goto cleanup;
 
 			current_offset += wrote;
@@ -321,13 +489,13 @@ int ffi_call_function(FFI_Context *ctx, VM *pVM, FFI_Function *func, List *aArgs
 
 	{
 		FFI_Type *ret_type = func->type->return_type;
+		const void *ret_ptr = NULL;
 		if (ret_type && (ffi_kind_is_aggregate(ret_type->kind) || ffi_is_int128(ret_type->kind))) {
-			/* By-value struct/union/complex/int128 return: libffi writes the
-			   whole value into a caller-provided buffer of the type's size;
-			   the scalar union below would overflow for anything larger than
-			   16 bytes and would be misaligned for 16-byte int128. */
+			/* By-value struct/union/complex/int128 return: libffi requires at
+			   least sizeof(ffi_arg) bytes even for small aggregates. */
 			size_t ret_size = ret_type->size > 0 ? ret_type->size : 1;
-			void *ret_buf = ring_state_calloc(ctx->ring_state, 1, ret_size);
+			size_t alloc_size = ret_size >= sizeof(ffi_arg) ? ret_size : sizeof(ffi_arg);
+			void *ret_buf = ring_state_calloc(ctx->ring_state, 1, alloc_size);
 			if (!ret_buf) {
 				ring_vm_error(pVM, "out of memory");
 				goto cleanup;
@@ -372,25 +540,110 @@ int ffi_call_function(FFI_Context *ctx, VM *pVM, FFI_Function *func, List *aArgs
 			else
 				ffi_call(&func->cif, FFI_FN(func->func_ptr), &result, arg_values);
 			ffi_push_return_value(pVM, &result, ret_type);
+			if (ret_type->kind == FFI_KIND_POINTER ||
+				(ret_type->kind == FFI_KIND_STRING && ret_type->pointer_depth > 0))
+				ret_ptr = result.p;
 		}
 
-		if (arg_storage)
+		if (ffi_type_contains_pointer(ret_type)) {
+			if (ret_type->kind == FFI_KIND_POINTER ||
+				(ret_type->kind == FFI_KIND_STRING && ret_type->pointer_depth > 0))
+				ffi_temp_free_or_pin(ctx, &temps, ret_ptr);
+			else
+				ffi_temp_pin_all(ctx, &temps);
+		} else {
+			ffi_temp_free_all(ctx, &temps);
+		}
+		if (heap_storage && arg_storage)
 			ring_state_free(ctx->ring_state, arg_storage);
-		if (arg_values)
+		if (heap_values && arg_values)
 			ring_state_free(ctx->ring_state, arg_values);
 		return 0;
 	}
 
 cleanup:
-	if (arg_storage)
+	ffi_temp_free_all(ctx, &temps);
+	if (heap_storage && arg_storage)
 		ring_state_free(ctx->ring_state, arg_storage);
-	if (arg_values)
+	if (heap_values && arg_values)
 		ring_state_free(ctx->ring_state, arg_values);
 	return -1;
 }
 
+static void ffi_variadic_double_hints(const char *fmt, bool *hints, int count)
+{
+	if (!fmt || !hints || count <= 0)
+		return;
+
+	const char *p = fmt;
+	int idx = 0;
+	while (*p && idx < count) {
+		if (*p++ != '%')
+			continue;
+		if (*p == '%') {
+			p++;
+			continue;
+		}
+
+		/* flags */
+		while (*p == '-' || *p == '+' || *p == ' ' || *p == '#' || *p == '0' || *p == '\'')
+			p++;
+		/* field width (a '*' consumes an int argument) */
+		if (*p == '*') {
+			idx++;
+			p++;
+		} else {
+			while (isdigit((unsigned char)*p))
+				p++;
+		}
+		/* precision */
+		if (*p == '.') {
+			p++;
+			if (*p == '*') {
+				idx++;
+				p++;
+			} else {
+				while (isdigit((unsigned char)*p))
+					p++;
+			}
+		}
+		/* length modifiers */
+		while (*p == 'h' || *p == 'l' || *p == 'j' || *p == 'z' || *p == 't' || *p == 'L' ||
+			   *p == 'q')
+			p++;
+		if (!*p)
+			break;
+
+		char conv = *p++;
+		if (conv == 'm') /* glibc %m consumes no argument */
+			continue;
+		if (idx < count) {
+			switch (conv) {
+			case 'f':
+			case 'F':
+			case 'e':
+			case 'E':
+			case 'g':
+			case 'G':
+			case 'a':
+			case 'A':
+				hints[idx] = true;
+				break;
+			default:
+				break;
+			}
+		}
+		idx++;
+	}
+}
+
 int ffi_call_variadic(FFI_Context *ctx, VM *pVM, FFI_Function *func, List *aArgs, int api_offset)
 {
+	if (!func || !func->type || !func->type->return_type) {
+		ring_vm_error(pVM, "invalid variadic function definition");
+		return -1;
+	}
+
 	int fixed_count = func->type->param_count;
 
 	int arg_count;
@@ -402,6 +655,35 @@ int ffi_call_variadic(FFI_Context *ctx, VM *pVM, FFI_Function *func, List *aArgs
 	if (arg_count < fixed_count) {
 		ring_vm_error(pVM, "not enough arguments for variadic call");
 		return -1;
+	}
+
+	FFI_TempAllocs temps;
+	ffi_temp_init(&temps);
+
+	int variadic_count = arg_count - fixed_count;
+	bool *var_double = NULL;
+	if (variadic_count > 0) {
+		var_double = (bool *)ring_state_calloc(ctx->ring_state, (size_t)variadic_count, sizeof(bool));
+
+		/* A printf-style format string lets us keep whole-number doubles as
+		   doubles for %f/%e/%g instead of promoting them to int. */
+		const char *fmt = NULL;
+		for (int fi = fixed_count - 1; fi >= 0; fi--) {
+			FFI_Type *pt = func->type->param_types ? func->type->param_types[fi] : NULL;
+			if (!pt || !FFI_IS_POINTER_TYPE(pt))
+				continue;
+			if (aArgs) {
+				if (ring_list_isstring(aArgs, fi + 1)) {
+					fmt = ring_list_getstring(aArgs, fi + 1);
+					break;
+				}
+			} else if (ring_vm_api_isstring((void *)pVM, api_offset + fi)) {
+				fmt = ring_vm_api_getstring((void *)pVM, api_offset + fi);
+				break;
+			}
+		}
+		if (var_double && fmt)
+			ffi_variadic_double_hints(fmt, var_double, variadic_count);
 	}
 
 	ffi_type **arg_types = NULL;
@@ -434,6 +716,9 @@ int ffi_call_variadic(FFI_Context *ctx, VM *pVM, FFI_Function *func, List *aArgs
 		arg_storage = ring_state_calloc(ctx->ring_state, 1, storage_size);
 
 		if (!arg_types || !arg_values || !arg_storage) {
+			ffi_temp_free_all(ctx, &temps);
+			if (var_double)
+				ring_state_free(ctx->ring_state, var_double);
 			if (arg_types)
 				ring_state_free(ctx->ring_state, arg_types);
 			if (arg_values)
@@ -465,8 +750,13 @@ int ffi_call_variadic(FFI_Context *ctx, VM *pVM, FFI_Function *func, List *aArgs
 
 			ffi_type *inferred_ffi_type = NULL;
 			size_t wrote = 0;
+			bool force_double =
+				var_double && i >= fixed_count && var_double[i - fixed_count];
 			if (ffi_store_arg(ctx, pVM, aArgs, i, param_idx, ptype, storage_ptr, &inferred_ffi_type,
-							  &wrote) < 0) {
+							  &wrote, &temps, force_double) < 0) {
+				ffi_temp_free_all(ctx, &temps);
+				if (var_double)
+					ring_state_free(ctx->ring_state, var_double);
 				ring_state_free(ctx->ring_state, arg_types);
 				ring_state_free(ctx->ring_state, arg_values);
 				ring_state_free(ctx->ring_state, arg_storage);
@@ -486,6 +776,9 @@ int ffi_call_variadic(FFI_Context *ctx, VM *pVM, FFI_Function *func, List *aArgs
 	ffi_status status = ffi_prep_cif_var(&var_cif, func->type->abi, fixed_count, arg_count,
 										 func->type->return_type->ffi_type_ptr, arg_types);
 	if (status != FFI_OK) {
+		ffi_temp_free_all(ctx, &temps);
+		if (var_double)
+			ring_state_free(ctx->ring_state, var_double);
 		if (arg_types)
 			ring_state_free(ctx->ring_state, arg_types);
 		if (arg_values)
@@ -497,10 +790,15 @@ int ffi_call_variadic(FFI_Context *ctx, VM *pVM, FFI_Function *func, List *aArgs
 	}
 
 	FFI_Type *ret_type = func->type->return_type;
+	const void *ret_ptr = NULL;
 	if (ret_type && (ffi_kind_is_aggregate(ret_type->kind) || ffi_is_int128(ret_type->kind))) {
 		size_t ret_size = ret_type->size > 0 ? ret_type->size : 1;
-		void *ret_buf = ring_state_calloc(ctx->ring_state, 1, ret_size);
+		size_t alloc_size = ret_size >= sizeof(ffi_arg) ? ret_size : sizeof(ffi_arg);
+		void *ret_buf = ring_state_calloc(ctx->ring_state, 1, alloc_size);
 		if (!ret_buf) {
+			ffi_temp_free_all(ctx, &temps);
+			if (var_double)
+				ring_state_free(ctx->ring_state, var_double);
 			if (arg_types)
 				ring_state_free(ctx->ring_state, arg_types);
 			if (arg_values)
@@ -540,8 +838,22 @@ int ffi_call_variadic(FFI_Context *ctx, VM *pVM, FFI_Function *func, List *aArgs
 
 		ffi_call(&var_cif, FFI_FN(func->func_ptr), &result, arg_values);
 		ffi_push_return_value(pVM, &result, ret_type);
+		if (ret_type->kind == FFI_KIND_POINTER ||
+			(ret_type->kind == FFI_KIND_STRING && ret_type->pointer_depth > 0))
+			ret_ptr = result.p;
 	}
 
+	if (ffi_type_contains_pointer(ret_type)) {
+		if (ret_type->kind == FFI_KIND_POINTER ||
+			(ret_type->kind == FFI_KIND_STRING && ret_type->pointer_depth > 0))
+			ffi_temp_free_or_pin(ctx, &temps, ret_ptr);
+		else
+			ffi_temp_pin_all(ctx, &temps);
+	} else {
+		ffi_temp_free_all(ctx, &temps);
+	}
+	if (var_double)
+		ring_state_free(ctx->ring_state, var_double);
 	if (arg_types)
 		ring_state_free(ctx->ring_state, arg_types);
 	if (arg_values)
@@ -565,6 +877,10 @@ RING_FUNC(ring_cffi_invoke)
 	}
 
 	FFI_Context *ctx = get_or_create_context(pPointer);
+	if (!ctx) {
+		RING_API_ERROR("Out of memory creating FFI context");
+		return;
+	}
 	List *pList = RING_API_GETLIST(1);
 	FFI_Function *func = (FFI_Function *)ring_list_getpointer(pList, RING_CPOINTER_POINTER);
 	if (!func || (!func->cif_prepared && !(func->type && func->type->is_variadic))) {
@@ -601,6 +917,10 @@ RING_FUNC(ring_cffi_varfunc)
 	}
 
 	FFI_Context *ctx = get_or_create_context(pPointer);
+	if (!ctx) {
+		RING_API_ERROR("Out of memory creating FFI context");
+		return;
+	}
 	List *pList = RING_API_GETLIST(1);
 	FFI_Library *lib = (FFI_Library *)ring_list_getpointer(pList, RING_CPOINTER_POINTER);
 	if (!lib) {
@@ -692,6 +1012,10 @@ RING_FUNC(ring_cffi_varcall)
 	}
 
 	FFI_Context *ctx = get_or_create_context(pPointer);
+	if (!ctx) {
+		RING_API_ERROR("Out of memory creating FFI context");
+		return;
+	}
 	List *pList = RING_API_GETLIST(1);
 	FFI_Function *func = (FFI_Function *)ring_list_getpointer(pList, RING_CPOINTER_POINTER);
 	if (!func || !func->type || !func->type->is_variadic) {

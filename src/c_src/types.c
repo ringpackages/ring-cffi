@@ -94,7 +94,7 @@ static ffi_type *ffi_get_primitive_type(FFI_TypeKind kind)
 	}
 }
 
-static size_t ffi_get_primitive_size(FFI_TypeKind kind)
+size_t ffi_get_primitive_size(FFI_TypeKind kind)
 {
 	switch (kind) {
 	case FFI_KIND_VOID:
@@ -184,6 +184,50 @@ bool ffi_is_64bit_int(FFI_TypeKind kind)
 	}
 }
 
+bool ffi_is_unsigned_64bit_int(FFI_TypeKind kind)
+{
+	return kind == FFI_KIND_UINT64 || kind == FFI_KIND_ULONGLONG ||
+		   (kind == FFI_KIND_SIZE_T && sizeof(size_t) == 8) ||
+		   (kind == FFI_KIND_UINTPTR_T && sizeof(uintptr_t) == 8) ||
+		   (kind == FFI_KIND_ULONG && sizeof(unsigned long) == 8);
+}
+
+bool ffi_parse_i64(const char *s, void *out, bool is_unsigned)
+{
+	if (!s || !out)
+		return false;
+	const char *p = s;
+	while (isspace((unsigned char)*p))
+		p++;
+	if (!*p)
+		return false;
+	if (is_unsigned && *p == '-')
+		return false;
+
+	char *end = NULL;
+	errno = 0;
+	if (is_unsigned) {
+		unsigned long long v = strtoull(p, &end, 10);
+		if (end == p || errno == ERANGE)
+			return false;
+		while (isspace((unsigned char)*end))
+			end++;
+		if (*end != '\0')
+			return false;
+		*(uint64_t *)out = (uint64_t)v;
+	} else {
+		long long v = strtoll(p, &end, 10);
+		if (end == p || errno == ERANGE)
+			return false;
+		while (isspace((unsigned char)*end))
+			end++;
+		if (*end != '\0')
+			return false;
+		*(int64_t *)out = (int64_t)v;
+	}
+	return true;
+}
+
 bool ffi_is_int128(FFI_TypeKind kind)
 {
 	return kind == FFI_KIND_INT128 || kind == FFI_KIND_UINT128;
@@ -204,6 +248,36 @@ bool ffi_kind_is_aggregate(FFI_TypeKind kind)
 	default:
 		return false;
 	}
+}
+
+static bool ffi_type_contains_pointer_depth(FFI_Type *type, int depth)
+{
+	if (!type || depth > 32)
+		return false;
+
+	/* FFI_KIND_STRING with depth 0 is copied into a Ring string by
+	   ffi_push_to_ring; deeper string pointers stay cpointers. */
+	if (type->kind == FFI_KIND_POINTER)
+		return true;
+	if (type->kind == FFI_KIND_STRING)
+		return type->pointer_depth > 0;
+
+	FFI_StructField *fields = NULL;
+	if (type->kind == FFI_KIND_STRUCT && type->info.struct_type)
+		fields = type->info.struct_type->fields;
+	else if (type->kind == FFI_KIND_UNION && type->info.union_type)
+		fields = type->info.union_type->fields;
+
+	for (FFI_StructField *field = fields; field; field = field->next) {
+		if (field->type && ffi_type_contains_pointer_depth(field->type, depth + 1))
+			return true;
+	}
+	return false;
+}
+
+bool ffi_type_contains_pointer(FFI_Type *type)
+{
+	return ffi_type_contains_pointer_depth(type, 0);
 }
 
 bool ffi_abi_parse(const char *name, ffi_abi *out)
@@ -333,6 +407,10 @@ RING_FUNC(ring_cffi_sizeof)
 	}
 
 	FFI_Context *ctx = get_or_create_context(pPointer);
+	if (!ctx) {
+		RING_API_ERROR("Out of memory creating FFI context");
+		return;
+	}
 	const char *type_name = RING_API_GETSTRING(1);
 
 	FFI_Type *type = ffi_type_parse(ctx, type_name);
@@ -448,6 +526,34 @@ static FFI_TypeKind parse_type_kind(const char *name)
 	return FFI_KIND_UNKNOWN;
 }
 
+static void strip_trailing_qualifiers(char *p)
+{
+	size_t len = strlen(p);
+	while (len > 0) {
+		while (len > 0 && isspace((unsigned char)p[len - 1]))
+			p[--len] = '\0';
+		if (len >= 10 && strncmp(p + len - 10, "__restrict", 10) == 0 &&
+			(len == 10 || (!isalnum((unsigned char)p[len - 11]) && p[len - 11] != '_'))) {
+			len -= 10;
+			p[len] = '\0';
+		} else if (len >= 8 && strncmp(p + len - 8, "volatile", 8) == 0 &&
+				   (len == 8 || (!isalnum((unsigned char)p[len - 9]) && p[len - 9] != '_'))) {
+			len -= 8;
+			p[len] = '\0';
+		} else if (len >= 8 && strncmp(p + len - 8, "restrict", 8) == 0 &&
+				   (len == 8 || (!isalnum((unsigned char)p[len - 9]) && p[len - 9] != '_'))) {
+			len -= 8;
+			p[len] = '\0';
+		} else if (len >= 5 && strncmp(p + len - 5, "const", 5) == 0 &&
+				   (len == 5 || (!isalnum((unsigned char)p[len - 6]) && p[len - 6] != '_'))) {
+			len -= 5;
+			p[len] = '\0';
+		} else {
+			break;
+		}
+	}
+}
+
 FFI_Type *ffi_type_parse(FFI_Context *ctx, const char *type_str)
 {
 	if (!ctx || !type_str)
@@ -467,36 +573,65 @@ FFI_Type *ffi_type_parse(FFI_Context *ctx, const char *type_str)
 	strcpy(buf, type_str);
 
 	char *p = buf;
-	while (*p && isspace(*p))
+	while (*p && isspace((unsigned char)*p))
 		p++;
 
-	while (strncmp(p, "const", 5) == 0 || strncmp(p, "volatile", 8) == 0) {
-		if (strncmp(p, "const", 5) == 0 && !isalnum(p[5]) && p[5] != '_')
+	while (*p) {
+		if (strncmp(p, "const", 5) == 0 && !isalnum((unsigned char)p[5]) && p[5] != '_')
 			p += 5;
-		else if (strncmp(p, "volatile", 8) == 0 && !isalnum(p[8]) && p[8] != '_')
+		else if (strncmp(p, "volatile", 8) == 0 && !isalnum((unsigned char)p[8]) && p[8] != '_')
 			p += 8;
+		else if (strncmp(p, "restrict", 8) == 0 && !isalnum((unsigned char)p[8]) && p[8] != '_')
+			p += 8;
+		else if (strncmp(p, "__restrict", 10) == 0 && !isalnum((unsigned char)p[10]) &&
+				 p[10] != '_')
+			p += 10;
 		else
 			break;
-		while (*p && isspace(*p))
+		while (*p && isspace((unsigned char)*p))
 			p++;
 	}
 
 	int ptr_count = 0;
-	char *end = p + strlen(p) - 1;
-	while (end > p && (*end == '*' || isspace(*end))) {
-		if (*end == '*')
+	strip_trailing_qualifiers(p);
+	size_t plen = strlen(p);
+	while (plen > 0) {
+		while (plen > 0 && isspace((unsigned char)p[plen - 1]))
+			p[--plen] = '\0';
+		if (plen > 0 && p[plen - 1] == '*') {
 			ptr_count++;
-		end--;
+			p[--plen] = '\0';
+			strip_trailing_qualifiers(p);
+			plen = strlen(p);
+		} else {
+			break;
+		}
 	}
-	*(end + 1) = '\0';
 
-	end = p + strlen(p) - 1;
-	while (end > p && isspace(*end))
-		end--;
-	*(end + 1) = '\0';
+	if (strncmp(p, "struct", 6) == 0 && isspace((unsigned char)p[6])) {
+		p += 6;
+		while (*p && isspace((unsigned char)*p))
+			p++;
+	} else if (strncmp(p, "union", 5) == 0 && isspace((unsigned char)p[5])) {
+		p += 5;
+		while (*p && isspace((unsigned char)*p))
+			p++;
+	} else if (strncmp(p, "enum", 4) == 0 && isspace((unsigned char)p[4])) {
+		p += 4;
+		while (*p && isspace((unsigned char)*p))
+			p++;
+	}
 
+	FFI_Type *base = NULL;
 	FFI_TypeKind kind = parse_type_kind(p);
-	if (kind == FFI_KIND_UNKNOWN) {
+	if (kind == FFI_KIND_UNKNOWN && ctx->typedefs) {
+		FFI_Type *td = (FFI_Type *)ring_hashtable_findpointer(ctx->typedefs, p);
+		if (td) {
+			/* Keep char* typedefs working as pointers when adding '*' */
+			base = td;
+		}
+	}
+	if (!base && kind == FFI_KIND_UNKNOWN) {
 		FFI_StructType *st_lookup = (FFI_StructType *)ring_hashtable_findpointer(ctx->structs, p);
 		if (st_lookup) {
 			kind = FFI_KIND_STRUCT;
@@ -504,63 +639,179 @@ FFI_Type *ffi_type_parse(FFI_Context *ctx, const char *type_str)
 			FFI_UnionType *ut_lookup = (FFI_UnionType *)ring_hashtable_findpointer(ctx->unions, p);
 			if (ut_lookup) {
 				kind = FFI_KIND_UNION;
+			} else {
+				FFI_EnumType *et_lookup = (FFI_EnumType *)ring_hashtable_findpointer(ctx->enums, p);
+				if (et_lookup) {
+					kind = FFI_KIND_ENUM;
+				}
 			}
 		}
 	}
-	if (kind == FFI_KIND_UNKNOWN) {
+	if (!base && kind == FFI_KIND_UNKNOWN) {
 		ffi_set_error(ctx, "Unknown type: '%s'", type_str);
 		ring_state_free(ctx->ring_state, buf);
 		return NULL;
 	}
-	FFI_Type *base;
-	if (kind == FFI_KIND_STRUCT) {
-		FFI_StructType *st_found = (FFI_StructType *)ring_hashtable_findpointer(ctx->structs, p);
-		base = (FFI_Type *)ring_state_malloc(ctx->ring_state, sizeof(FFI_Type));
-		if (!base) {
-			ring_state_free(ctx->ring_state, buf);
-			return NULL;
+	if (!base) {
+		if (kind == FFI_KIND_STRUCT) {
+			FFI_StructType *st_found = (FFI_StructType *)ring_hashtable_findpointer(ctx->structs, p);
+			base = (FFI_Type *)ring_state_malloc(ctx->ring_state, sizeof(FFI_Type));
+			if (!base) {
+				ring_state_free(ctx->ring_state, buf);
+				return NULL;
+			}
+			memset(base, 0, sizeof(FFI_Type));
+			base->kind = FFI_KIND_STRUCT;
+			base->info.struct_type = st_found;
+			base->ffi_type_ptr = &st_found->ffi_type_def;
+			base->size = st_found->size;
+			base->alignment = st_found->alignment;
+			ring_list_addcustomringpointer_gc(ctx->ring_state, ctx->gc_list, base, ffi_gc_free_type);
+		} else if (kind == FFI_KIND_UNION) {
+			FFI_UnionType *ut_found = (FFI_UnionType *)ring_hashtable_findpointer(ctx->unions, p);
+			base = (FFI_Type *)ring_state_malloc(ctx->ring_state, sizeof(FFI_Type));
+			if (!base) {
+				ring_state_free(ctx->ring_state, buf);
+				return NULL;
+			}
+			memset(base, 0, sizeof(FFI_Type));
+			base->kind = FFI_KIND_UNION;
+			base->info.union_type = ut_found;
+			base->ffi_type_ptr = ut_found->ffi_elements ? &ut_found->ffi_type_def : &ffi_type_void;
+			base->size = ut_found->size;
+			base->alignment = ut_found->alignment;
+			ring_list_addcustomringpointer_gc(ctx->ring_state, ctx->gc_list, base, ffi_gc_free_type);
+		} else if (kind == FFI_KIND_ENUM) {
+			FFI_EnumType *et_found = (FFI_EnumType *)ring_hashtable_findpointer(ctx->enums, p);
+			base = (FFI_Type *)ring_state_malloc(ctx->ring_state, sizeof(FFI_Type));
+			if (!base) {
+				ring_state_free(ctx->ring_state, buf);
+				return NULL;
+			}
+			memset(base, 0, sizeof(FFI_Type));
+			base->kind = FFI_KIND_ENUM;
+			base->info.enum_type = et_found;
+			base->ffi_type_ptr = &ffi_type_sint;
+			base->size = sizeof(int);
+			base->alignment = sizeof(int);
+			ring_list_addcustomringpointer_gc(ctx->ring_state, ctx->gc_list, base, ffi_gc_free_type);
+		} else {
+			base = ffi_type_primitive(ctx, kind);
 		}
-		memset(base, 0, sizeof(FFI_Type));
-		base->kind = FFI_KIND_STRUCT;
-		base->info.struct_type = st_found;
-		base->ffi_type_ptr = &st_found->ffi_type_def;
-		base->size = st_found->size;
-		base->alignment = st_found->alignment;
-		ring_list_addcustomringpointer_gc(ctx->ring_state, ctx->gc_list, base, ffi_gc_free_type);
-	} else if (kind == FFI_KIND_UNION) {
-		FFI_UnionType *ut_found = (FFI_UnionType *)ring_hashtable_findpointer(ctx->unions, p);
-		base = (FFI_Type *)ring_state_malloc(ctx->ring_state, sizeof(FFI_Type));
-		if (!base) {
-			ring_state_free(ctx->ring_state, buf);
-			return NULL;
-		}
-		memset(base, 0, sizeof(FFI_Type));
-		base->kind = FFI_KIND_UNION;
-		base->info.union_type = ut_found;
-		base->ffi_type_ptr = ut_found->ffi_elements ? &ut_found->ffi_type_def : &ffi_type_void;
-		base->size = ut_found->size;
-		base->alignment = ut_found->alignment;
-		ring_list_addcustomringpointer_gc(ctx->ring_state, ctx->gc_list, base, ffi_gc_free_type);
-	} else {
-		base = ffi_type_primitive(ctx, kind);
 	}
 
 	FFI_Type *result = base;
-	if (ptr_count > 0) {
+	if (ptr_count > 0 && result) {
 		FFI_Type *ptr_type = base;
 		for (int i = 0; i < ptr_count; i++) {
 			ptr_type = ffi_type_ptr(ctx, ptr_type);
+			if (!ptr_type) {
+				result = NULL;
+				break;
+			}
 		}
 		result = ptr_type;
 	}
 
 	/* Store in cache */
 	if (ctx->type_cache && result) {
-		ring_hashtable_newpointer_gc(ctx->ring_state, ctx->type_cache, type_str, result);
+		ffi_ht_set_ptr(ctx, ctx->type_cache, type_str, result);
 	}
 
 	ring_state_free(ctx->ring_state, buf);
 	return result;
+}
+
+FFI_Type *ffi_type_parse_array(FFI_Context *ctx, const char *type_str, size_t *array_count)
+{
+	if (array_count)
+		*array_count = 0;
+	if (!ctx || !type_str)
+		return NULL;
+
+	ctx->error_msg[0] = '\0';
+	char *buf = (char *)ring_state_malloc(ctx->ring_state, strlen(type_str) + 1);
+	if (!buf) {
+		ffi_set_error(ctx, "Out of memory parsing type");
+		return NULL;
+	}
+	strcpy(buf, type_str);
+
+	size_t total = 0;
+	size_t len = strlen(buf);
+	while (len > 0) {
+		while (len > 0 && isspace((unsigned char)buf[len - 1]))
+			buf[--len] = '\0';
+		if (len == 0 || buf[len - 1] != ']')
+			break;
+
+		size_t open = len - 1;
+		while (open > 0 && buf[open] != '[')
+			open--;
+		if (buf[open] != '[') {
+			ffi_set_error(ctx, "Invalid array syntax in type '%s'", type_str);
+			ring_state_free(ctx->ring_state, buf);
+			return NULL;
+		}
+
+		size_t dim = 0;
+		bool have_digit = false;
+		for (size_t i = open + 1; i < len - 1; i++) {
+			unsigned char c = (unsigned char)buf[i];
+			if (isspace(c))
+				continue;
+			if (!isdigit(c)) {
+				ffi_set_error(ctx, "Invalid array dimension in type '%s'", type_str);
+				ring_state_free(ctx->ring_state, buf);
+				return NULL;
+			}
+			have_digit = true;
+			size_t d = (size_t)(c - '0');
+			if (dim > (SIZE_MAX - d) / 10) {
+				ffi_set_error(ctx, "Array dimension overflow in type '%s'", type_str);
+				ring_state_free(ctx->ring_state, buf);
+				return NULL;
+			}
+			dim = dim * 10 + d;
+		}
+		if (!have_digit || dim == 0) {
+			ffi_set_error(ctx, "Invalid array dimension in type '%s'", type_str);
+			ring_state_free(ctx->ring_state, buf);
+			return NULL;
+		}
+		if (total == 0) {
+			total = dim;
+		} else {
+			if (dim > SIZE_MAX / total) {
+				ffi_set_error(ctx, "Array size overflow in type '%s'", type_str);
+				ring_state_free(ctx->ring_state, buf);
+				return NULL;
+			}
+			total *= dim;
+		}
+		buf[open] = '\0';
+		len = open;
+	}
+
+	while (len > 0 && isspace((unsigned char)buf[len - 1]))
+		buf[--len] = '\0';
+	if (len == 0 || strchr(buf, '[') || strchr(buf, ']')) {
+		ffi_set_error(ctx, "Invalid array syntax in type '%s'", type_str);
+		ring_state_free(ctx->ring_state, buf);
+		return NULL;
+	}
+
+	FFI_Type *type = ffi_type_parse(ctx, buf);
+	if (!type) {
+		if (ctx->error_msg[0] == '\0')
+			ffi_set_error(ctx, "Unknown type: '%s'", type_str);
+		ring_state_free(ctx->ring_state, buf);
+		return NULL;
+	}
+	if (array_count)
+		*array_count = total;
+	ring_state_free(ctx->ring_state, buf);
+	return type;
 }
 
 RING_FUNC(ring_cffi_typeof)
@@ -571,6 +822,10 @@ RING_FUNC(ring_cffi_typeof)
 	}
 
 	FFI_Context *ctx = get_or_create_context(pPointer);
+	if (!ctx) {
+		RING_API_ERROR("Out of memory creating FFI context");
+		return;
+	}
 	const char *name = RING_API_GETSTRING(1);
 
 	FFI_StructType *st = (FFI_StructType *)ring_hashtable_findpointer(ctx->structs, (char *)name);
@@ -600,6 +855,7 @@ RING_FUNC(ring_cffi_typeof)
 		memset(type, 0, sizeof(FFI_Type));
 		type->kind = FFI_KIND_UNION;
 		type->info.union_type = ut;
+		type->ffi_type_ptr = ut->ffi_elements ? &ut->ffi_type_def : &ffi_type_void;
 		type->size = ut->size;
 		type->alignment = ut->alignment;
 		RING_API_RETMANAGEDCPOINTER(type, "FFI_Type", ffi_gc_free_type);
@@ -616,10 +872,25 @@ RING_FUNC(ring_cffi_typeof)
 		memset(type, 0, sizeof(FFI_Type));
 		type->kind = FFI_KIND_ENUM;
 		type->info.enum_type = et;
+		type->ffi_type_ptr = &ffi_type_sint;
 		type->size = sizeof(int);
 		type->alignment = sizeof(int);
 		RING_API_RETMANAGEDCPOINTER(type, "FFI_Type", ffi_gc_free_type);
 		return;
+	}
+
+	if (ctx->typedefs) {
+		FFI_Type *td = (FFI_Type *)ring_hashtable_findpointer(ctx->typedefs, (char *)name);
+		if (td) {
+			FFI_Type *type = (FFI_Type *)ring_state_malloc(ctx->ring_state, sizeof(FFI_Type));
+			if (!type) {
+				RING_API_ERROR("ffi_typeof: out of memory");
+				return;
+			}
+			*type = *td;
+			RING_API_RETMANAGEDCPOINTER(type, "FFI_Type", ffi_gc_free_type);
+			return;
+		}
 	}
 
 	RING_API_ERROR("ffi_typeof: type not found");

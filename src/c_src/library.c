@@ -46,6 +46,10 @@ RING_FUNC(ring_cffi_load)
 	}
 
 	FFI_Context *ctx = get_or_create_context(pPointer);
+	if (!ctx) {
+		RING_API_ERROR("Out of memory creating FFI context");
+		return;
+	}
 	const char *path = RING_API_GETSTRING(1);
 
 	FFI_Library *lib = ffi_library_open(ctx, path);

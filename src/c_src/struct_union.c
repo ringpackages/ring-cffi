@@ -28,8 +28,9 @@ FFI_StructType *ffi_struct_define(FFI_Context *ctx, const char *name)
 	return st;
 }
 
-int ffi_struct_add_field(FFI_Context *ctx, FFI_StructType *st, const char *name, FFI_Type *type,
-						 size_t bit_width)
+int ffi_struct_add_field_full(FFI_Context *ctx, FFI_StructType *st, const char *name,
+							  FFI_Type *type, size_t bit_width, bool is_bitfield,
+							  size_t array_count)
 {
 	if (!st || !name || !type)
 		return -1;
@@ -41,10 +42,15 @@ int ffi_struct_add_field(FFI_Context *ctx, FFI_StructType *st, const char *name,
 
 	memset(field, 0, sizeof(FFI_StructField));
 	field->name = ring_state_malloc(ctx->ring_state, strlen(name) + 1);
-	if (field->name)
-		strcpy(field->name, name);
+	if (!field->name) {
+		ring_state_free(ctx->ring_state, field);
+		return -1;
+	}
+	strcpy(field->name, name);
 	field->type = type;
 	field->bit_width = bit_width;
+	field->is_bitfield = is_bitfield;
+	field->array_count = array_count;
 
 	if (!st->fields) {
 		st->fields = field;
@@ -59,10 +65,30 @@ int ffi_struct_add_field(FFI_Context *ctx, FFI_StructType *st, const char *name,
 	return 0;
 }
 
-int ffi_struct_add_field_full(FFI_Context *ctx, FFI_StructType *st, const char *name,
-							  FFI_Type *type, size_t bit_width)
+int ffi_struct_add_field(FFI_Context *ctx, FFI_StructType *st, const char *name, FFI_Type *type,
+						 size_t bit_width)
 {
-	return ffi_struct_add_field(ctx, st, name, type, bit_width);
+	return ffi_struct_add_field_full(ctx, st, name, type, bit_width, bit_width > 0, 0);
+}
+
+static bool ffi_elems_push(FFI_Context *ctx, ffi_type ***elems, size_t *count, size_t *cap,
+						   ffi_type *item)
+{
+	if (*count + 1 >= *cap) {
+		size_t new_cap = (*cap == 0) ? 16 : (*cap * 2);
+		ffi_type **new_arr =
+			(ffi_type **)ring_state_malloc(ctx->ring_state, sizeof(ffi_type *) * new_cap);
+		if (!new_arr)
+			return false;
+		if (*elems && *count > 0)
+			memcpy(new_arr, *elems, sizeof(ffi_type *) * (*count));
+		if (*elems)
+			ring_state_free(ctx->ring_state, *elems);
+		*elems = new_arr;
+		*cap = new_cap;
+	}
+	(*elems)[(*count)++] = item;
+	return true;
 }
 
 int ffi_struct_finalize(FFI_Context *ctx, FFI_StructType *st)
@@ -74,71 +100,120 @@ int ffi_struct_finalize(FFI_Context *ctx, FFI_StructType *st)
 	if (count == 0) {
 		st->size = 0;
 		st->alignment = 1;
+		st->ffi_type_def.size = 0;
+		st->ffi_type_def.alignment = 0;
+		st->ffi_type_def.type = FFI_TYPE_STRUCT;
+		st->ffi_type_def.elements = NULL;
+		if (st->name)
+			ffi_ht_set_ptr(ctx, ctx->structs, st->name, st);
 		return 0;
 	}
 
-	st->ffi_elements =
-		(ffi_type **)ring_state_malloc(ctx->ring_state, sizeof(ffi_type *) * (count + 1));
-	if (!st->ffi_elements)
-		return -1;
+	if (st->ffi_elements) {
+		ring_state_free(ctx->ring_state, st->ffi_elements);
+		st->ffi_elements = NULL;
+	}
+
+	ffi_type **elems = NULL;
+	size_t elem_count = 0;
+	size_t elem_cap = 0;
 
 	FFI_StructField *field = st->fields;
 	size_t byte_offset = 0;
 	size_t bit_pos = 0;
 	size_t max_align = 1;
 	size_t current_bf_unit_size = 0;
-	int ffi_idx = 0;
 
-	while (field && ffi_idx < count) {
-		if (field->bit_width > 0) {
-			size_t unit_bits = field->type->size * 8;
-			size_t field_align = field->type->alignment;
+	while (field) {
+		if (field->is_bitfield) {
+			size_t unit_size = field->type->size;
+			size_t field_align = field->type->alignment > 0 ? field->type->alignment : 1;
 
-			if (field_align > max_align)
-				max_align = field_align;
-
-			if (bit_pos > 0 && (bit_pos + field->bit_width) > unit_bits) {
-				byte_offset += current_bf_unit_size;
-				bit_pos = 0;
+			if (unit_size == 0) {
+				ring_state_free(ctx->ring_state, elems);
+				ffi_set_error(ctx, "Invalid zero-sized bitfield type");
+				return -1;
 			}
 
-			if (bit_pos == 0) {
+			if (field->bit_width == 0) {
+				/* Zero-width bitfield forces next bitfield to next alignment boundary. */
+				if (bit_pos > 0) {
+					byte_offset += current_bf_unit_size;
+					bit_pos = 0;
+				}
 				byte_offset = FFI_ALIGN(byte_offset, field_align);
-				current_bf_unit_size = field->type->size;
+				field->offset = byte_offset;
+				field->size = 0;
+				field->bit_offset = 0;
+			} else {
+				size_t unit_bits = unit_size * 8;
+				if (field_align > max_align)
+					max_align = field_align;
+
+				if (bit_pos > 0 && (bit_pos + field->bit_width) > unit_bits) {
+					byte_offset += current_bf_unit_size;
+					bit_pos = 0;
+				}
+
+				if (bit_pos == 0) {
+					byte_offset = FFI_ALIGN(byte_offset, field_align);
+					current_bf_unit_size = unit_size;
+					/* Emit one libffi element per packed storage unit. */
+					if (!ffi_elems_push(ctx, &elems, &elem_count, &elem_cap,
+										field->type->ffi_type_ptr)) {
+						ring_state_free(ctx->ring_state, elems);
+						return -1;
+					}
+				}
+
+				field->offset = byte_offset;
+				field->size = unit_size;
+				field->bit_offset = bit_pos;
+				bit_pos += field->bit_width;
+
+				while (bit_pos >= unit_bits) {
+					byte_offset += current_bf_unit_size;
+					bit_pos -= unit_bits;
+				}
 			}
-
-			field->offset = byte_offset;
-			field->size = field->type->size;
-			field->bit_offset = bit_pos;
-			bit_pos += field->bit_width;
-
-			while (bit_pos >= unit_bits) {
-				byte_offset += current_bf_unit_size;
-				bit_pos -= unit_bits;
-			}
-
-			st->ffi_elements[ffi_idx] = field->type->ffi_type_ptr;
 		} else {
 			if (bit_pos > 0) {
 				byte_offset += current_bf_unit_size;
 				bit_pos = 0;
 			}
 
-			size_t align = field->type->alignment;
+			size_t align = field->type->alignment > 0 ? field->type->alignment : 1;
 			if (align > max_align)
 				max_align = align;
 
+			size_t arr_n = field->array_count > 0 ? field->array_count : 1;
+			if (field->type->size > 0 && arr_n > SIZE_MAX / field->type->size) {
+				ring_state_free(ctx->ring_state, elems);
+				ffi_set_error(ctx, "Struct field array size overflow");
+				return -1;
+			}
+
 			byte_offset = FFI_ALIGN(byte_offset, align);
 			field->offset = byte_offset;
-			field->size = field->type->size;
+			field->size = field->type->size * arr_n;
 			byte_offset += field->size;
 
-			st->ffi_elements[ffi_idx] = field->type->ffi_type_ptr;
+			for (size_t k = 0; k < arr_n; k++) {
+				if (!ffi_elems_push(ctx, &elems, &elem_count, &elem_cap,
+									field->type->ffi_type_ptr)) {
+					ring_state_free(ctx->ring_state, elems);
+					return -1;
+				}
+			}
 		}
 		field = field->next;
-		ffi_idx++;
 	}
-	st->ffi_elements[count] = NULL;
+
+	if (!ffi_elems_push(ctx, &elems, &elem_count, &elem_cap, NULL)) {
+		ring_state_free(ctx->ring_state, elems);
+		return -1;
+	}
+	st->ffi_elements = elems;
 
 	if (bit_pos > 0) {
 		byte_offset += current_bf_unit_size;
@@ -154,13 +229,84 @@ int ffi_struct_finalize(FFI_Context *ctx, FFI_StructType *st)
 	st->ffi_type_def.elements = st->ffi_elements;
 
 	if (st->name) {
-		ring_hashtable_newpointer_gc(ctx->ring_state, ctx->structs, st->name, st);
+		ffi_ht_set_ptr(ctx, ctx->structs, st->name, st);
 	}
 
 	return 0;
 }
 
-int ffi_union_add_field(FFI_Context *ctx, FFI_UnionType *ut, const char *name, FFI_Type *type)
+int ffi_union_finalize(FFI_Context *ctx, FFI_UnionType *ut)
+{
+	if (!ctx || !ut)
+		return -1;
+
+	size_t max_size = 0;
+	size_t max_align = 1;
+	size_t elem_total = 0;
+	FFI_StructField *field = ut->fields;
+	while (field) {
+		if (field->type) {
+			size_t arr_n = field->array_count > 0 ? field->array_count : 1;
+			if (field->type->size > 0 && arr_n > SIZE_MAX / field->type->size) {
+				ffi_set_error(ctx, "Union field array size overflow");
+				return -1;
+			}
+			size_t field_size = field->type->size * arr_n;
+			if (field_size > max_size)
+				max_size = field_size;
+			if (field->type->alignment > max_align)
+				max_align = field->type->alignment;
+			if (arr_n > SIZE_MAX - elem_total) {
+				ffi_set_error(ctx, "Union field element count overflow");
+				return -1;
+			}
+			elem_total += arr_n;
+		}
+		field = field->next;
+	}
+
+	ut->alignment = max_align;
+	ut->size = FFI_ALIGN(max_size, max_align);
+
+	if (ut->ffi_elements) {
+		ring_state_free(ctx->ring_state, ut->ffi_elements);
+		ut->ffi_elements = NULL;
+	}
+
+	/* libffi has no FFI_TYPE_UNION: emulate a union as a struct with preset
+	   size/alignment (ffi_prep_cif leaves them alone when non-zero). */
+	if (ut->field_count > 0 && elem_total <= (SIZE_MAX / sizeof(ffi_type *)) - 1) {
+		ut->ffi_elements = (ffi_type **)ring_state_malloc(
+			ctx->ring_state, sizeof(ffi_type *) * (elem_total + 1));
+		if (ut->ffi_elements) {
+			size_t idx = 0;
+			field = ut->fields;
+			while (field) {
+				if (field->type) {
+					size_t arr_n = field->array_count > 0 ? field->array_count : 1;
+					for (size_t k = 0; k < arr_n; k++)
+						ut->ffi_elements[idx++] = field->type->ffi_type_ptr;
+				}
+				field = field->next;
+			}
+			ut->ffi_elements[idx] = NULL;
+		}
+	}
+
+	ut->ffi_type_def.type = FFI_TYPE_STRUCT;
+	ut->ffi_type_def.elements = ut->ffi_elements;
+	ut->ffi_type_def.size = ut->size;
+	ut->ffi_type_def.alignment = (unsigned short)ut->alignment;
+
+	if (ut->name) {
+		ffi_ht_set_ptr(ctx, ctx->unions, ut->name, ut);
+	}
+
+	return 0;
+}
+
+int ffi_union_add_field(FFI_Context *ctx, FFI_UnionType *ut, const char *name, FFI_Type *type,
+						size_t array_count)
 {
 	if (!ut || !name || !type)
 		return -1;
@@ -172,13 +318,25 @@ int ffi_union_add_field(FFI_Context *ctx, FFI_UnionType *ut, const char *name, F
 
 	memset(field, 0, sizeof(FFI_StructField));
 	field->name = ring_state_malloc(ctx->ring_state, strlen(name) + 1);
-	if (field->name)
-		strcpy(field->name, name);
+	if (!field->name) {
+		ring_state_free(ctx->ring_state, field);
+		return -1;
+	}
+	strcpy(field->name, name);
+
+	size_t arr_n = array_count > 0 ? array_count : 1;
+	if (type->size > 0 && arr_n > SIZE_MAX / type->size) {
+		ring_state_free(ctx->ring_state, field->name);
+		ring_state_free(ctx->ring_state, field);
+		return -1;
+	}
+
 	field->type = type;
 	field->offset = 0;
-	field->size = type->size;
+	field->size = type->size * arr_n;
 	field->bit_width = 0;
 	field->bit_offset = 0;
+	field->array_count = array_count;
 
 	if (!ut->fields) {
 		ut->fields = field;
@@ -190,8 +348,8 @@ int ffi_union_add_field(FFI_Context *ctx, FFI_UnionType *ut, const char *name, F
 	}
 	ut->field_count++;
 
-	if (type->size > ut->size)
-		ut->size = type->size;
+	if (field->size > ut->size)
+		ut->size = field->size;
 	if (type->alignment > ut->alignment)
 		ut->alignment = type->alignment;
 
@@ -228,6 +386,10 @@ RING_FUNC(ring_cffi_struct)
 	}
 
 	FFI_Context *ctx = get_or_create_context(pPointer);
+	if (!ctx) {
+		RING_API_ERROR("Out of memory creating FFI context");
+		return;
+	}
 	const char *name = RING_API_GETSTRING(1);
 
 	FFI_StructType *st = ffi_struct_define(ctx, name);
@@ -241,25 +403,38 @@ RING_FUNC(ring_cffi_struct)
 		int field_count = ring_list_getsize(fields);
 
 		for (int i = 1; i <= field_count; i++) {
-			if (!ring_list_islist(fields, i))
-				continue;
+			if (!ring_list_islist(fields, i)) {
+				RING_API_ERROR("ffi_struct: each field definition must be a [name, type] list");
+				return;
+			}
 
 			List *field_def = ring_list_getlist(fields, i);
-			if (ring_list_getsize(field_def) < 2)
-				continue;
+			if (ring_list_getsize(field_def) < 2 || !ring_list_isstring(field_def, 1) ||
+				!ring_list_isstring(field_def, 2)) {
+				RING_API_ERROR("ffi_struct: each field must contain [name_string, type_string]");
+				return;
+			}
 
 			const char *field_name = ring_list_getstring(field_def, 1);
 			const char *field_type = ring_list_getstring(field_def, 2);
 
-			FFI_Type *type = ffi_type_parse(ctx, field_type);
-			if (type) {
-				ffi_struct_add_field(ctx, st, field_name, type, 0);
+			size_t array_count = 0;
+			FFI_Type *type = ffi_type_parse_array(ctx, field_type, &array_count);
+			if (!type) {
+				RING_API_ERROR(ffi_get_error(ctx));
+				return;
+			}
+			if (ffi_struct_add_field_full(ctx, st, field_name, type, 0, false,
+										  array_count) != 0) {
+				RING_API_ERROR("ffi_struct: out of memory adding field");
+				return;
 			}
 		}
 	}
 
 	if (ffi_struct_finalize(ctx, st) != 0) {
-		RING_API_ERROR("ffi_struct: failed to finalize struct");
+		RING_API_ERROR(ctx->error_msg[0] ? ffi_get_error(ctx)
+										 : "ffi_struct: failed to finalize struct");
 		return;
 	}
 
@@ -286,6 +461,10 @@ RING_FUNC(ring_cffi_struct_new)
 	}
 
 	FFI_Context *ctx = get_or_create_context(pPointer);
+	if (!ctx) {
+		RING_API_ERROR("Out of memory creating FFI context");
+		return;
+	}
 	List *pList = RING_API_GETLIST(1);
 	FFI_Type *type = (FFI_Type *)ring_list_getpointer(pList, RING_CPOINTER_POINTER);
 
@@ -330,10 +509,19 @@ RING_FUNC(ring_cffi_field)
 	}
 
 	const char *field_path = RING_API_GETSTRING(3);
-
-	char path_buf[256];
-	strncpy(path_buf, field_path, sizeof(path_buf) - 1);
-	path_buf[sizeof(path_buf) - 1] = '\0';
+	size_t path_len = strlen(field_path);
+	char stack_buf[256];
+	char *path_buf = stack_buf;
+	bool heap_buf = false;
+	if (path_len >= sizeof(stack_buf)) {
+		path_buf = (char *)malloc(path_len + 1);
+		if (!path_buf) {
+			RING_API_ERROR("ffi_field: out of memory");
+			return;
+		}
+		heap_buf = true;
+	}
+	memcpy(path_buf, field_path, path_len + 1);
 
 	void *cur_ptr = ptr;
 	FFI_Type *cur_type = type;
@@ -347,16 +535,26 @@ RING_FUNC(ring_cffi_field)
 
 		if (cur_type->kind == FFI_KIND_STRUCT) {
 			FFI_StructType *st = cur_type->info.struct_type;
+			if (!st) {
+				if (heap_buf)
+					free(path_buf);
+				RING_API_ERROR("ffi_field: invalid struct type");
+				return;
+			}
 			FFI_StructField *field = ffi_struct_find_field(st, segment);
 			if (!field) {
+				if (heap_buf)
+					free(path_buf);
 				RING_API_ERROR("ffi_field: field not found in struct");
 				return;
 			}
-			if (field->bit_width > 0) {
+			if (field->is_bitfield && field->bit_width > 0) {
 				void *field_ptr = (char *)cur_ptr + field->offset;
 				char tag[64];
 				snprintf(tag, sizeof(tag), "%s_%d_%d_%d", FFI_BITFIELD_TYPE_TAG,
 						 (int)field->type->kind, (int)field->bit_offset, (int)field->bit_width);
+				if (heap_buf)
+					free(path_buf);
 				RING_API_RETCPOINTER(field_ptr, tag);
 				return;
 			}
@@ -364,24 +562,38 @@ RING_FUNC(ring_cffi_field)
 			cur_type = field->type;
 		} else if (cur_type->kind == FFI_KIND_UNION) {
 			FFI_UnionType *ut = cur_type->info.union_type;
+			if (!ut) {
+				if (heap_buf)
+					free(path_buf);
+				RING_API_ERROR("ffi_field: invalid union type");
+				return;
+			}
 			FFI_StructField *ufield = ffi_union_find_field(ut, segment);
 			if (!ufield) {
+				if (heap_buf)
+					free(path_buf);
 				RING_API_ERROR("ffi_field: field not found in union");
 				return;
 			}
-			if (ufield->bit_width > 0) {
+			if (ufield->is_bitfield && ufield->bit_width > 0) {
 				char tag[64];
 				snprintf(tag, sizeof(tag), "%s_%d_%d_%d", FFI_BITFIELD_TYPE_TAG,
 						 (int)ufield->type->kind, (int)ufield->bit_offset, (int)ufield->bit_width);
+				if (heap_buf)
+					free(path_buf);
 				RING_API_RETCPOINTER(cur_ptr, tag);
 				return;
 			}
 			cur_type = ufield->type;
 		} else {
 			if (!dot) {
+				if (heap_buf)
+					free(path_buf);
 				RING_API_RETCPOINTER(cur_ptr, "FFI_Ptr");
 				return;
 			}
+			if (heap_buf)
+				free(path_buf);
 			RING_API_ERROR("ffi_field: intermediate field is not a struct or union");
 			return;
 		}
@@ -389,6 +601,8 @@ RING_FUNC(ring_cffi_field)
 		segment = dot ? dot + 1 : NULL;
 	}
 
+	if (heap_buf)
+		free(path_buf);
 	RING_API_RETCPOINTER(cur_ptr, "FFI_Ptr");
 }
 
@@ -412,10 +626,19 @@ RING_FUNC(ring_cffi_field_offset)
 	}
 
 	const char *field_path = RING_API_GETSTRING(2);
-
-	char path_buf[256];
-	strncpy(path_buf, field_path, sizeof(path_buf) - 1);
-	path_buf[sizeof(path_buf) - 1] = '\0';
+	size_t path_len = strlen(field_path);
+	char stack_buf[256];
+	char *path_buf = stack_buf;
+	bool heap_buf = false;
+	if (path_len >= sizeof(stack_buf)) {
+		path_buf = (char *)malloc(path_len + 1);
+		if (!path_buf) {
+			RING_API_ERROR("ffi_field_offset: out of memory");
+			return;
+		}
+		heap_buf = true;
+	}
+	memcpy(path_buf, field_path, path_len + 1);
 
 	FFI_Type *cur_type = type;
 	size_t cumulative_offset = 0;
@@ -429,8 +652,16 @@ RING_FUNC(ring_cffi_field_offset)
 
 		if (cur_type->kind == FFI_KIND_STRUCT) {
 			FFI_StructType *st = cur_type->info.struct_type;
+			if (!st) {
+				if (heap_buf)
+					free(path_buf);
+				RING_API_RETNUMBER(-1);
+				return;
+			}
 			FFI_StructField *field = ffi_struct_find_field(st, segment);
 			if (!field) {
+				if (heap_buf)
+					free(path_buf);
 				RING_API_RETNUMBER(-1);
 				return;
 			}
@@ -438,13 +669,23 @@ RING_FUNC(ring_cffi_field_offset)
 			cur_type = field->type;
 		} else if (cur_type->kind == FFI_KIND_UNION) {
 			FFI_UnionType *ut = cur_type->info.union_type;
+			if (!ut) {
+				if (heap_buf)
+					free(path_buf);
+				RING_API_RETNUMBER(-1);
+				return;
+			}
 			FFI_StructField *ufield = ffi_union_find_field(ut, segment);
 			if (!ufield) {
+				if (heap_buf)
+					free(path_buf);
 				RING_API_RETNUMBER(-1);
 				return;
 			}
 			cur_type = ufield->type;
 		} else {
+			if (heap_buf)
+				free(path_buf);
 			RING_API_RETNUMBER(-1);
 			return;
 		}
@@ -452,6 +693,8 @@ RING_FUNC(ring_cffi_field_offset)
 		segment = dot ? dot + 1 : NULL;
 	}
 
+	if (heap_buf)
+		free(path_buf);
 	RING_API_RETNUMBER((double)cumulative_offset);
 }
 
@@ -480,6 +723,10 @@ RING_FUNC(ring_cffi_enum)
 	}
 
 	FFI_Context *ctx = get_or_create_context(pPointer);
+	if (!ctx) {
+		RING_API_ERROR("Out of memory creating FFI context");
+		return;
+	}
 	const char *name = RING_API_GETSTRING(1);
 
 	FFI_EnumType *et = (FFI_EnumType *)ring_state_malloc(ctx->ring_state, sizeof(FFI_EnumType));
@@ -491,8 +738,11 @@ RING_FUNC(ring_cffi_enum)
 	ring_list_addcustomringpointer_gc(ctx->ring_state, ctx->gc_list, et, ffi_gc_free_enum);
 
 	et->name = ring_state_malloc(ctx->ring_state, strlen(name) + 1);
-	if (et->name)
-		strcpy(et->name, name);
+	if (!et->name) {
+		RING_API_ERROR("ffi_enum: out of memory");
+		return;
+	}
+	strcpy(et->name, name);
 
 	if (RING_API_PARACOUNT >= 2 && RING_API_ISLIST(2)) {
 		List *consts = RING_API_GETLIST(2);
@@ -505,7 +755,7 @@ RING_FUNC(ring_cffi_enum)
 
 			List *const_def = ring_list_getlist(consts, i);
 			int def_size = ring_list_getsize(const_def);
-			if (def_size < 1)
+			if (def_size < 1 || !ring_list_isstring(const_def, 1))
 				continue;
 
 			const char *const_name = ring_list_getstring(const_def, 1);
@@ -539,7 +789,7 @@ RING_FUNC(ring_cffi_enum)
 		}
 	}
 
-	ring_hashtable_newpointer_gc(ctx->ring_state, ctx->enums, name, et);
+	ffi_ht_set_ptr(ctx, ctx->enums, name, et);
 
 	RING_API_RETCPOINTER(et, "FFI_Enum");
 }
@@ -601,6 +851,10 @@ RING_FUNC(ring_cffi_union)
 	}
 
 	FFI_Context *ctx = get_or_create_context(pPointer);
+	if (!ctx) {
+		RING_API_ERROR("Out of memory creating FFI context");
+		return;
+	}
 	const char *name = RING_API_GETSTRING(1);
 
 	FFI_UnionType *ut = (FFI_UnionType *)ring_state_malloc(ctx->ring_state, sizeof(FFI_UnionType));
@@ -618,86 +872,40 @@ RING_FUNC(ring_cffi_union)
 	}
 	strcpy(ut->name, name);
 
-	size_t max_size = 0;
-	size_t max_align = 1;
-
 	if (RING_API_PARACOUNT >= 2 && RING_API_ISLIST(2)) {
 		List *fields = RING_API_GETLIST(2);
 		int field_count = ring_list_getsize(fields);
 
 		for (int i = 1; i <= field_count; i++) {
-			if (!ring_list_islist(fields, i))
-				continue;
+			if (!ring_list_islist(fields, i)) {
+				RING_API_ERROR("ffi_union: each field definition must be a [name, type] list");
+				return;
+			}
 
 			List *field_def = ring_list_getlist(fields, i);
-			if (ring_list_getsize(field_def) < 2)
-				continue;
+			if (ring_list_getsize(field_def) < 2 || !ring_list_isstring(field_def, 1) ||
+				!ring_list_isstring(field_def, 2)) {
+				RING_API_ERROR("ffi_union: each field must contain [name_string, type_string]");
+				return;
+			}
 
 			const char *field_name = ring_list_getstring(field_def, 1);
 			const char *field_type = ring_list_getstring(field_def, 2);
 
-			FFI_Type *type = ffi_type_parse(ctx, field_type);
-			if (type) {
-				FFI_StructField *field =
-					(FFI_StructField *)ring_state_malloc(ctx->ring_state, sizeof(FFI_StructField));
-				if (field) {
-					memset(field, 0, sizeof(FFI_StructField));
-					field->name = ring_state_malloc(ctx->ring_state, strlen(field_name) + 1);
-					if (field->name)
-						strcpy(field->name, field_name);
-					field->type = type;
-					field->offset = 0;
-					field->size = type->size;
-
-					if (!ut->fields) {
-						ut->fields = field;
-					} else {
-						FFI_StructField *last = ut->fields;
-						while (last->next)
-							last = last->next;
-						last->next = field;
-					}
-					ut->field_count++;
-
-					if (type->size > max_size)
-						max_size = type->size;
-					if (type->alignment > max_align)
-						max_align = type->alignment;
-				}
+			size_t array_count = 0;
+			FFI_Type *type = ffi_type_parse_array(ctx, field_type, &array_count);
+			if (!type) {
+				RING_API_ERROR(ffi_get_error(ctx));
+				return;
+			}
+			if (ffi_union_add_field(ctx, ut, field_name, type, array_count) != 0) {
+				RING_API_ERROR("ffi_union: out of memory adding field");
+				return;
 			}
 		}
 	}
 
-	ut->size = FFI_ALIGN(max_size, max_align);
-	ut->alignment = max_align;
-
-	/* libffi has no FFI_TYPE_UNION: per its documentation a union is
-	   emulated as a struct whose size/alignment are preset to the union's
-	   real values (ffi_prep_cif only recomputes them when zero), so the ABI
-	   classification sees every member's type but the union layout. */
-	ut->ffi_elements =
-		(ffi_type **)ring_state_malloc(ctx->ring_state, sizeof(ffi_type *) * (ut->field_count + 1));
-	if (ut->ffi_elements) {
-		FFI_StructField *field = ut->fields;
-		int idx = 0;
-		while (field) {
-			if (field->type)
-				ut->ffi_elements[idx++] = field->type->ffi_type_ptr;
-			field = field->next;
-		}
-		ut->ffi_elements[idx] = NULL;
-		ut->ffi_type_def.type = FFI_TYPE_STRUCT;
-		ut->ffi_type_def.elements = ut->ffi_elements;
-		ut->ffi_type_def.size = ut->size;
-		ut->ffi_type_def.alignment = ut->alignment;
-	} else {
-		ut->ffi_type_def.type = FFI_TYPE_STRUCT;
-		ut->ffi_type_def.elements = NULL;
-		ut->ffi_type_def.size = ut->size;
-		ut->ffi_type_def.alignment = ut->alignment;
-	}
-
-	ring_hashtable_newpointer_gc(ctx->ring_state, ctx->unions, name, ut);
+	ffi_union_finalize(ctx, ut);
 
 	FFI_Type *type = (FFI_Type *)ring_state_malloc(ctx->ring_state, sizeof(FFI_Type));
 	if (!type) {
@@ -707,6 +915,7 @@ RING_FUNC(ring_cffi_union)
 	memset(type, 0, sizeof(FFI_Type));
 	type->kind = FFI_KIND_UNION;
 	type->info.union_type = ut;
+	type->ffi_type_ptr = ut->ffi_elements ? &ut->ffi_type_def : &ffi_type_void;
 	type->size = ut->size;
 	type->alignment = ut->alignment;
 
@@ -721,6 +930,10 @@ RING_FUNC(ring_cffi_union_new)
 	}
 
 	FFI_Context *ctx = get_or_create_context(pPointer);
+	if (!ctx) {
+		RING_API_ERROR("Out of memory creating FFI context");
+		return;
+	}
 	List *pList = RING_API_GETLIST(1);
 	FFI_Type *type = (FFI_Type *)ring_list_getpointer(pList, RING_CPOINTER_POINTER);
 

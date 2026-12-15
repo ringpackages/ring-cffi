@@ -22,4 +22,21 @@ FFI_LibHandle FFI_LoadLib_UTF8(const char *path)
 	free(wpath);
 	return handle;
 }
+
+const char *FFI_LibError_Win32(void)
+{
+	static FFI_TLS char err_buf[512];
+	DWORD err = GetLastError();
+	DWORD n = FormatMessageA(
+		FORMAT_MESSAGE_FROM_SYSTEM | FORMAT_MESSAGE_IGNORE_INSERTS,
+		NULL, err, MAKELANGID(LANG_NEUTRAL, SUBLANG_DEFAULT),
+		err_buf, (DWORD)sizeof(err_buf), NULL);
+	if (n == 0) {
+		snprintf(err_buf, sizeof(err_buf), "LoadLibrary failed (error %lu)", (unsigned long)err);
+	} else {
+		while (n > 0 && (err_buf[n - 1] == '\r' || err_buf[n - 1] == '\n' || err_buf[n - 1] == ' '))
+			err_buf[--n] = '\0';
+	}
+	return err_buf;
+}
 #endif

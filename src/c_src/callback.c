@@ -95,30 +95,45 @@ void ffi_callback_handler(ffi_cif *cif, void *ret, void **args, void *user_data)
 		}
 	}
 
+	FFI_Type *rtype = ftype->return_type;
+	if (ret && rtype->kind != FFI_KIND_VOID) {
+		size_t rsz = (ffi_kind_is_aggregate(rtype->kind) || ffi_is_int128(rtype->kind) ||
+					  rtype->kind == FFI_KIND_LONGDOUBLE)
+						 ? (rtype->size > 0 ? rtype->size : 1)
+						 : (rtype->size >= sizeof(ffi_arg) ? rtype->size : sizeof(ffi_arg));
+		memset(ret, 0, rsz);
+	}
+
+	if (!cb->call_buf) {
+		ring_list_deleteitem_gc(state, stack_list, ring_list_getsize(stack_list));
+		g_ffi_ctx = old_ctx;
+		return;
+	}
+
 	ring_vm_runcode(vm, cb->call_buf);
 
-	if (ftype->return_type->kind != FFI_KIND_VOID) {
-		List *cb_res_stack = ring_state_findvar(state, "__cffi_cb_res");
-		if (cb_res_stack && ring_list_islist(cb_res_stack, RING_VAR_VALUE)) {
-			List *res_list = ring_list_getlist(cb_res_stack, RING_VAR_VALUE);
-			int res_idx = ring_list_getsize(stack_list); /* The index we just used */
+	int res_idx = ring_list_getsize(stack_list); /* The index we just used */
+	if (rtype->kind != FFI_KIND_VOID) {
+		List *res_var = ring_state_findvar(state, "__cffi_cb_res");
+		if (res_var && ring_list_islist(res_var, RING_VAR_VALUE)) {
+			List *res_list = ring_list_getlist(res_var, RING_VAR_VALUE);
 
-			if (res_idx > 0 && res_idx <= ring_list_getsize(res_list)) {
-				FFI_Type *rtype = ftype->return_type;
+			if (res_idx > 0 && (unsigned int)res_idx <= ring_list_getsize(res_list)) {
 				if (rtype->kind == FFI_KIND_STRUCT || rtype->kind == FFI_KIND_UNION) {
-					/* By-value struct/union callback return: the Ring
-					   function returns a blob pointer; copy its bytes into
-					   libffi's return buffer (rets buffer is caller- or
-					   register-scratch owned, always writable here). */
 					if (ring_list_islist(res_list, res_idx)) {
 						List *ptr_list = ring_list_getlist(res_list, res_idx);
-						void *blob = ring_list_getpointer(ptr_list, RING_CPOINTER_POINTER);
-						if (blob)
-							memcpy(ret, blob, rtype->size > 0 ? rtype->size : 1);
+						if (ring_list_iscpointerlist_gc(state, ptr_list)) {
+							void *blob = ring_list_getpointer(ptr_list, RING_CPOINTER_POINTER);
+							if (blob)
+								memcpy(ret, blob, rtype->size > 0 ? rtype->size : 1);
+						}
 					}
 				} else if (ffi_is_int128(rtype->kind) && ring_list_isstring(res_list, res_idx)) {
 					ffi_parse_i128(ring_list_getstring(res_list, res_idx), ret,
 								   rtype->kind == FFI_KIND_UINT128);
+				} else if (rtype->kind == FFI_KIND_LONGDOUBLE &&
+						   ring_list_isstring(res_list, res_idx)) {
+					ffi_parse_ld(ring_list_getstring(res_list, res_idx), (long double *)ret);
 				} else if (rtype->kind == FFI_KIND_COMPLEX_FLOAT ||
 						   rtype->kind == FFI_KIND_COMPLEX_DOUBLE ||
 						   rtype->kind == FFI_KIND_COMPLEX_LONGDOUBLE) {
@@ -130,29 +145,44 @@ void ffi_callback_handler(ffi_cif *cif, void *ret, void **args, void *user_data)
 											 ring_list_getdouble(cl, 2));
 						}
 					}
+				} else if (rtype->kind == FFI_KIND_STRING && rtype->pointer_depth == 0) {
+					if (ring_list_isstring(res_list, res_idx)) {
+						if (ffi_cstring_store(state, ring_list_getstring(res_list, res_idx),
+											  &cb->ret_str_buf, &cb->ret_str_cap)) {
+							*(void **)ret = cb->ret_str_buf;
+						} else {
+							*(void **)ret = NULL;
+						}
+					} else if (ring_list_islist(res_list, res_idx)) {
+						List *ptr_list = ring_list_getlist(res_list, res_idx);
+						*(void **)ret = ring_list_iscpointerlist_gc(state, ptr_list)
+											? ring_list_getpointer(ptr_list, RING_CPOINTER_POINTER)
+											: NULL;
+					} else {
+						*(void **)ret = NULL;
+					}
 				} else if (rtype->kind == FFI_KIND_POINTER || rtype->pointer_depth > 0) {
 					if (ring_list_islist(res_list, res_idx)) {
 						List *ptr_list = ring_list_getlist(res_list, res_idx);
-						*(void **)ret = ring_list_getpointer(ptr_list, 1);
+						*(void **)ret = ring_list_iscpointerlist_gc(state, ptr_list)
+											? ring_list_getpointer(ptr_list, RING_CPOINTER_POINTER)
+											: NULL;
 					} else if (ring_list_ispointer(res_list, res_idx)) {
 						*(void **)ret = ring_list_getpointer(res_list, res_idx);
 					} else {
 						*(void **)ret = NULL;
 					}
 				} else if (ffi_is_64bit_int(rtype->kind) && ring_list_isstring(res_list, res_idx)) {
-					const char *str = ring_list_getstring(res_list, res_idx);
-					if (rtype->kind == FFI_KIND_UINT64 || rtype->kind == FFI_KIND_ULONGLONG ||
-						(rtype->kind == FFI_KIND_SIZE_T && sizeof(size_t) == 8) ||
-						(rtype->kind == FFI_KIND_UINTPTR_T && sizeof(uintptr_t) == 8) ||
-						(rtype->kind == FFI_KIND_ULONG && sizeof(unsigned long) == 8)) {
-						*(uint64_t *)ret = (uint64_t)strtoull(str, NULL, 10);
-					} else {
-						*(int64_t *)ret = (int64_t)strtoll(str, NULL, 10);
-					}
+					ffi_parse_i64(ring_list_getstring(res_list, res_idx), ret,
+								  ffi_is_unsigned_64bit_int(rtype->kind));
 				} else if (ring_list_isdouble(res_list, res_idx)) {
 					double val = ring_list_getdouble(res_list, res_idx);
 					ffi_write_typed_value(ret, rtype, val);
 				}
+			}
+
+			if (res_idx > 0 && (unsigned int)res_idx == ring_list_getsize(res_list)) {
+				ring_list_deleteitem_gc(state, res_list, res_idx);
 			}
 		}
 	}
@@ -177,6 +207,10 @@ RING_FUNC(ring_cffi_callback)
 	}
 
 	FFI_Context *ctx = get_or_create_context(pPointer);
+	if (!ctx) {
+		RING_API_ERROR("Out of memory creating FFI context");
+		return;
+	}
 	const char *func_name = RING_API_GETSTRING(1);
 	const char *ret_type_str = RING_API_GETSTRING(2);
 
@@ -305,48 +339,51 @@ RING_FUNC(ring_cffi_callback)
 
 	cb->ffi_arg_types = arg_types;
 
-	/* Build cached reentrant call string */
-	char tmp_buf[4096];
-	char *tp = tmp_buf;
-	size_t trem = sizeof(tmp_buf);
-	int tn;
+	/* Build cached reentrant call string with exact allocation sizing. */
+	const char *prefix =
+		"__cb_idx = len(__cffi_cb_args)\n"
+		"while len(__cffi_cb_res) < __cb_idx add(__cffi_cb_res, 0) end\n";
+	const char *ret_reset = (ret_type->kind != FFI_KIND_VOID) ? "__cffi_cb_res[__cb_idx] = 0\n" : "";
+	const char *ret_assign = (ret_type->kind != FFI_KIND_VOID) ? "__cffi_cb_res[__cb_idx] = " : "";
 
-	tn = snprintf(tp, trem,
-				  "__cb_idx = len(__cffi_cb_args)\n"
-				  "if len(__cffi_cb_res) < __cb_idx add(__cffi_cb_res, 0) ok\n");
-	tp += tn;
-	trem -= tn;
-
-	if (ret_type->kind != FFI_KIND_VOID) {
-		tn = snprintf(tp, trem, "__cffi_cb_res[__cb_idx] = ");
-		tp += tn;
-		trem -= tn;
-	}
-
-	tn = snprintf(tp, trem, "%s(", func_name);
-	tp += tn;
-	trem -= tn;
-
+	size_t call_len = strlen(prefix) + strlen(ret_reset) + strlen(ret_assign) + strlen(func_name) +
+					  2 + 1; /* '(' + ')' + '\0' */
 	for (int i = 0; i < param_count; i++) {
-		if (i > 0) {
-			tn = snprintf(tp, trem, ", ");
-			tp += tn;
-			trem -= tn;
-		}
-		tn = snprintf(tp, trem, "__cffi_cb_args[__cb_idx][%d]", i + 1);
+		int arg_len = snprintf(NULL, 0, "%s__cffi_cb_args[__cb_idx][%d]", i > 0 ? ", " : "", i + 1);
+		if (arg_len > 0)
+			call_len += (size_t)arg_len;
+	}
+
+	cb->call_buf = (char *)ring_state_malloc(ctx->ring_state, call_len);
+	if (!cb->call_buf) {
+		ffi_closure_free(cb->closure);
+		ring_state_free(ctx->ring_state, ftype);
+		if (cb->ring_func_name)
+			ring_state_free(ctx->ring_state, cb->ring_func_name);
+		ring_state_free(ctx->ring_state, cb);
+		if (arg_types)
+			ring_state_free(ctx->ring_state, arg_types);
+		if (param_types)
+			ring_state_free(ctx->ring_state, param_types);
+		RING_API_ERROR("ffi_callback: out of memory building trampoline");
+		return;
+	}
+
+	char *tp = cb->call_buf;
+	size_t trem = call_len;
+	int tn = snprintf(tp, trem, "%s%s%s%s(", prefix, ret_reset, ret_assign, func_name);
+	if (tn > 0 && (size_t)tn < trem) {
 		tp += tn;
-		trem -= tn;
+		trem -= (size_t)tn;
 	}
-
-	tn = snprintf(tp, trem, ")");
-	tp += tn;
-	trem -= tn;
-
-	size_t call_len = (size_t)(tp - tmp_buf) + 1;
-	cb->call_buf = ring_state_malloc(ctx->ring_state, call_len);
-	if (cb->call_buf) {
-		memcpy(cb->call_buf, tmp_buf, call_len);
+	for (int i = 0; i < param_count; i++) {
+		tn = snprintf(tp, trem, "%s__cffi_cb_args[__cb_idx][%d]", i > 0 ? ", " : "", i + 1);
+		if (tn > 0 && (size_t)tn < trem) {
+			tp += tn;
+			trem -= (size_t)tn;
+		}
 	}
+	snprintf(tp, trem, ")");
 
 	RING_API_RETMANAGEDCPOINTER(cb, "FFI_Callback", ffi_gc_free_callback);
 }

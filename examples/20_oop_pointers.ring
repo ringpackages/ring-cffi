@@ -31,9 +31,9 @@ pDeref2 = oFFI.deref(pPtr)
 ? nl + "--- 64-bit Integers ---"
 pI64 = oFFI.alloc("int64")
 cVal = "1234567890123456789"
-oFFI.i64Set(pI64, cVal, NULL)
+oFFI.i64Set(pI64, cVal, NULL, 0)
 ? "Set i64: " + cVal
-? "Get i64: " + oFFI.i64Get(pI64, NULL)
+? "Get i64: " + oFFI.i64Get(pI64, NULL, 0)
 
 func getLibcPath
     if isWindows()

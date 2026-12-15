@@ -423,6 +423,36 @@ class CFFITest
 		run("test_call_plan_loop", :test_call_plan_loop)
 		? ""
 
+		? "Testing Regression Fixes..."
+		run("test_cdef_struct_inline_array_layout", :test_cdef_struct_inline_array_layout)
+		run("test_cdef_bitfield_signed_and_zerowidth", :test_cdef_bitfield_signed_and_zerowidth)
+		run("test_cdef_typedef_alias_and_qualifiers", :test_cdef_typedef_alias_and_qualifiers)
+		run("test_cdef_enum_type_and_hex", :test_cdef_enum_type_and_hex)
+		run("test_cdef_union_layout_and_typeof", :test_cdef_union_layout_and_typeof)
+		run("test_cdef_pending_abi_reset", :test_cdef_pending_abi_reset)
+		run("test_cdef_many_params_and_paren_name", :test_cdef_many_params_and_paren_name)
+		run("test_bind_all_idempotent", :test_bind_all_idempotent)
+		run("test_i64_unsigned_and_validation", :test_i64_unsigned_and_validation)
+		run("test_callback_invoke_direct", :test_callback_invoke_direct)
+		run("test_callback_no_stale_return", :test_callback_no_stale_return)
+		run("test_callback_long_signature", :test_callback_long_signature)
+		run("test_callback_string_return_reuses_buffer", :test_callback_string_return_reuses_buffer)
+		run("test_set_callback_in_struct", :test_set_callback_in_struct)
+		run("test_set_pointer_invalid_raises", :test_set_pointer_invalid_raises)
+		run("test_set_pointer_string_reuses_buffer", :test_set_pointer_string_reuses_buffer)
+		run("test_invoke_plain_list_for_ptr_raises", :test_invoke_plain_list_for_ptr_raises)
+		run("test_struct_invalid_field_raises", :test_struct_invalid_field_raises)
+		run("test_wstring_utf8_roundtrip", :test_wstring_utf8_roundtrip)
+		run("test_deref_int128_and_null_tostring", :test_deref_int128_and_null_tostring)
+		run("test_complex_callback_invoke", :test_complex_callback_invoke)
+		run("test_temp_string_and_struct_return_loop", :test_temp_string_and_struct_return_loop)
+		run("test_interior_pointer_return_survives_temp_string", :test_interior_pointer_return_survives_temp_string)
+		run("test_cdef_union_inline_array_layout", :test_cdef_union_inline_array_layout)
+		run("test_variadic_double_promotion", :test_variadic_double_promotion)
+		run("test_cdef_unknown_field_type_rejected", :test_cdef_unknown_field_type_rejected)
+		run("test_highlevel_inline_array_fields", :test_highlevel_inline_array_fields)
+		? ""
+
 		# Cleanup
 		cleanup()
 
@@ -1519,9 +1549,22 @@ class CFFITest
 		oTest = new FFI
 		pI64 = oTest.alloc("int64")
 		cValue = "1234567890123456789"
-		oTest.i64Set(pI64, cValue, NULL)
-		cResult = oTest.i64Get(pI64, NULL)
+		oTest.i64Set(pI64, cValue, NULL, 0)
+		cResult = oTest.i64Get(pI64, NULL, 0)
 		assertEq(cResult, cValue, "i64Get/i64Set should work in FFI class")
+
+		pU64 = oTest.alloc("uint64")
+		cMax = "18446744073709551615"
+		oTest.i64Set(pU64, cMax, NULL, 1)
+		assertEq(oTest.i64Get(pU64, NULL, 1), cMax,
+			"i64Get/i64Set unsigned max roundtrip should work in FFI class")
+
+		pU64Arr = oTest.allocArray("uint64", 2)
+		oTest.i64Set(pU64Arr, cMax, 0, 1)
+		oTest.i64Set(pU64Arr, "9223372036854775808", 1, 1)
+		assertEq(oTest.i64Get(pU64Arr, 0, 1), cMax, "unsigned indexed i64Get/i64Set element 0")
+		assertEq(oTest.i64Get(pU64Arr, 1, 1), "9223372036854775808",
+			"unsigned indexed i64Get/i64Set element 1")
 
 	func test_ffi_class_deref
 		oTest = new FFI
@@ -2102,3 +2145,532 @@ class CFFITest
 			ok
 		next
 		assert(true, "200 invokes through the reusable call plan")
+
+	# ==================== Regression Fix Tests ====================
+
+	func test_cdef_struct_inline_array_layout
+		oTest = new FFI(cLibcPath)
+		n = oTest.cdef("
+			struct InlineArrBuf {
+				char data[256];
+				int size;
+			};
+			struct Mat2x3 {
+				int m[2][3];
+				int tag;
+			};
+		")
+		assertEq(n, 2, "inline array structs parsed")
+		tBuf = cffi_typeof("InlineArrBuf")
+		assertEq(cffi_struct_size(tBuf), 260, "InlineArrBuf size must include 256-byte array")
+		assertEq(cffi_field_offset(tBuf, "data"), 0, "InlineArrBuf.data offset")
+		assertEq(cffi_field_offset(tBuf, "size"), 256, "InlineArrBuf.size offset")
+		tMat = cffi_typeof("Mat2x3")
+		assertEq(cffi_struct_size(tMat), 28, "Mat2x3 size must include 2x3 ints")
+		assertEq(cffi_field_offset(tMat, "tag"), 24, "Mat2x3.tag offset")
+
+	func test_cdef_bitfield_signed_and_zerowidth
+		oTest = new FFI(cLibcPath)
+		oTest.cdef("
+			struct SignedFlags {
+				int a : 3;
+				unsigned int b : 5;
+				unsigned int : 4;
+				unsigned int : 0;
+				int c;
+			};
+		")
+		t = cffi_typeof("SignedFlags")
+		assertEq(cffi_struct_size(t), 8, "SignedFlags size with zero-width bitfield")
+		assertEq(cffi_field_offset(t, "a"), 0, "SignedFlags.a offset")
+		assertEq(cffi_field_offset(t, "b"), 0, "SignedFlags.b offset")
+		assertEq(cffi_field_offset(t, "c"), 4, "SignedFlags.c aligned after :0")
+		p = cffi_struct_new(t)
+		pA = cffi_field(p, t, "a")
+		pB = cffi_field(p, t, "b")
+		pC = cffi_field(p, t, "c")
+		cffi_set(pA, "int", -1)
+		assertEq(cffi_get(pA, "int"), -1, "signed 3-bit bitfield preserves -1")
+		cffi_set(pA, "int", -4)
+		assertEq(cffi_get(pA, "int"), -4, "signed 3-bit bitfield preserves -4")
+		cffi_set(pA, "int", 3)
+		assertEq(cffi_get(pA, "int"), 3, "signed 3-bit bitfield preserves 3")
+		cffi_set(pB, "int", 31)
+		assertEq(cffi_get(pB, "int"), 31, "unsigned 5-bit bitfield stays unsigned")
+		cffi_set(pC, "int", 1234)
+		for i = 1 to 200
+			cffi_set(pB, "int", i % 32)
+			assertEq(cffi_get(pB, "int"), i % 32, "bitfield loop readback")
+		next
+		assertEq(cffi_get(pC, "int"), 1234, "normal field intact after bitfield loop")
+
+	func test_cdef_typedef_alias_and_qualifiers
+		oTest = new FFI(cLibcPath)
+		oTest.cdef("
+			typedef unsigned int my_u32;
+			typedef struct TagPoint {
+				int x;
+				int y;
+			} AliasPoint;
+		")
+		assertEq(cffi_sizeof("my_u32"), 4, "typedef scalar size")
+		assertEq(cffi_sizeof("my_u32*"), cffi_sizeof("ptr"), "typedef pointer size")
+		assertEq(cffi_sizeof("const my_u32"), 4, "const typedef size")
+		assertEq(cffi_sizeof("char * const"), cffi_sizeof("ptr"), "char * const size")
+		assertEq(cffi_sizeof("const char * restrict"), cffi_sizeof("ptr"), "const char * restrict size")
+		assertEq(cffi_sizeof("AliasPoint"), 8, "typedef struct alias size")
+		assertEq(cffi_sizeof("AliasPoint*"), cffi_sizeof("ptr"), "typedef struct alias pointer size")
+		assertEq(cffi_sizeof("struct TagPoint"), 8, "struct-prefixed sizeof")
+		tAlias = cffi_typeof("AliasPoint")
+		assertEq(cffi_struct_size(tAlias), 8, "typeof typedef struct alias size")
+		assertEq(cffi_field_offset(tAlias, "y"), 4, "typeof typedef struct alias field offset")
+
+	func test_cdef_enum_type_and_hex
+		oTest = new FFI(cLibcPath)
+		oTest.cdef("
+			enum HexEnum {
+				H_NEG = -5,
+				H_HEX = 0x20,
+				H_AFTER
+			};
+		")
+		assertEq(cffi_sizeof("HexEnum"), cffi_sizeof("int"), "sizeof enum by name")
+		assertEq(cffi_sizeof("enum HexEnum"), cffi_sizeof("int"), "sizeof enum with keyword")
+		t = cffi_typeof("HexEnum")
+		assertEq(cffi_enum_value(t, "H_NEG"), -5, "negative enum value")
+		assertEq(cffi_enum_value(t, "H_HEX"), 32, "hex enum value")
+		assertEq(cffi_enum_value(t, "H_AFTER"), 33, "enum auto-increment after hex")
+
+	func test_cdef_union_layout_and_typeof
+		oTest = new FFI(cLibcPath)
+		oTest.cdef("union CdefU { int i; double d; };")
+		t = cffi_typeof("CdefU")
+		assertEq(cffi_union_size(t), 8, "cdef union size")
+		assertEq(cffi_field_offset(t, "d"), 0, "cdef union field offset")
+		assertEq(cffi_sizeof("union CdefU"), 8, "sizeof union with keyword")
+
+	func test_cdef_pending_abi_reset
+		oTest = new FFI(cLibcPath)
+		n = oTest.cdef("
+			extern void __stdcall NonExistentWinSym(int);
+			int abs(int);
+		")
+		assertEq(n, 2, "unresolved stdcall + resolved abs parsed")
+		oTest.bindAll()
+		assertEq(abs(-19), 19, "abs still callable after unresolved stdcall")
+
+	func test_cdef_many_params_and_paren_name
+		pNull = cffi_nullptr()
+		cParams = ""
+		for i = 1 to 70
+			if i > 1
+				cParams += ", "
+			ok
+			cParams += "int p" + i
+		next
+		nMany = cffi_cdef(pNull, "int huge_fn(" + cParams + ");")
+		assertEq(nMany, 1, "function with 70 params parses cleanly")
+		nParen = cffi_cdef(pNull, "int (paren_decl)(int x);")
+		assertEq(nParen, 1, "parenthesized function name parses cleanly")
+		nBad = cffi_cdef(pNull, "int bad_fn(NoSuchType123 x);")
+		assertEq(nBad, 0, "function with unknown param type is rejected")
+
+	func test_bind_all_idempotent
+		oTest = new FFI(cLibcPath)
+		oTest.cdef("int abs(int);")
+		nFirst = oTest.bindAll()
+		nSecond = oTest.bindAll()
+		assert(nFirst >= 1, "first bindAll registers newly declared function")
+		assertEq(nSecond, 0, "second bindAll does not duplicate already-bound trampolines")
+
+	func test_i64_unsigned_and_validation
+		pU = cffi_new("uint64", 2)
+		cMax = "18446744073709551615"
+		cffi_set_i64(pU, cMax, 0, 1)
+		assertEq(cffi_get_i64(pU, 0, 1), cMax, "uint64 max roundtrip via cffi_set/get_i64")
+		cffi_set_i64(pU, "9223372036854775808", 1, 1)
+		assertEq(cffi_get_i64(pU, 1, 1), "9223372036854775808", "uint64 array index 1")
+		cffi_set(pU, "uint64", cMax)
+		assertEq(cffi_get(pU, "uint64"), cMax, "uint64 max via cffi_set/get")
+
+		aBad = [
+			["18446744073709551616", 1],
+			["-1", 1],
+			["123abc", 0],
+			["9223372036854775808", 0]
+		]
+		for aCase in aBad
+			nRaised = 0
+			try
+				cffi_set_i64(pU, aCase[1], 0, aCase[2])
+			catch
+				nRaised = 1
+			done
+			assertEq(nRaised, 1, "cffi_set_i64 rejects " + aCase[1])
+		next
+
+		nRaised = 0
+		try
+			cffi_set(pU, "int64", "123xyz")
+		catch
+			nRaised = 1
+		done
+		assertEq(nRaised, 1, "cffi_set rejects invalid int64 string")
+
+	func test_cb_str nVal
+		if nVal = 1
+			return "cb-hello"
+		ok
+		return "cb-other"
+
+	func test_cb_ld
+		return "3.14159265358979323846"
+
+	func test_cb_maybe_void nReturnVal
+		if nReturnVal = 1
+			return 42
+		ok
+
+	func test_callback_invoke_direct
+		oCbAdd = cffi_callback("test_callback_handler2", "int", ["int", "int"])
+		oAddFn = cffi_funcptr(oCbAdd, "int", ["int", "int"])
+		assertEq(cffi_invoke(oAddFn, [13, 29]), 42, "direct invoke of int callback")
+
+		oCbStr = cffi_callback("test_cb_str", "string", ["int"])
+		oStrFn = cffi_funcptr(oCbStr, "string", ["int"])
+		assertEq(cffi_invoke(oStrFn, [1]), "cb-hello", "direct invoke of string-returning callback")
+
+		oCbLd = cffi_callback("test_cb_ld", "long double", [])
+		oLdFn = cffi_funcptr(oCbLd, "long double", [])
+		nLd = cffi_invoke(oLdFn)
+		assert(nLd > 3.14 and nLd < 3.15, "long double callback return from string")
+
+	func test_callback_no_stale_return
+		oCb = cffi_callback("test_cb_maybe_void", "int", ["int"])
+		oFn = cffi_funcptr(oCb, "int", ["int"])
+		assertEq(cffi_invoke(oFn, [1]), 42, "callback first call returns 42")
+		assertEq(cffi_invoke(oFn, [0]), 0, "callback second call returning nothing gives 0, not stale 42")
+
+	func test_callback_long_signature
+		aArgs = []
+		for i = 1 to 150
+			add(aArgs, "int")
+		next
+		oCb = cffi_callback("test_callback_handler", "void", aArgs)
+		assertIsPointer(oCb, "callback with 150 params allocates call_buf cleanly")
+
+	func test_callback_string_return_reuses_buffer
+		oCb = cffi_callback("test_cb_str", "string", ["int"])
+		oFn = cffi_funcptr(oCb, "char*", ["int"])
+		pFirst = cffi_invoke(oFn, [1])
+		assertEq(cffi_tostring(pFirst), "cb-hello", "callback string return first value")
+		pSecond = cffi_invoke(oFn, [2])
+		assertEq(cffi_tostring(pSecond), "cb-other", "callback string return second value")
+		assert(pFirst = pSecond, "callback string returns reuse one bounded buffer")
+
+	func test_set_callback_in_struct
+		oDef = cffi_struct("CbHolder", [["fn", "ptr"]])
+		pHolder = cffi_struct_new(oDef)
+		oCb = cffi_callback("test_callback_handler2", "int", ["int", "int"])
+		pField = cffi_field(pHolder, oDef, "fn")
+		cffi_set(pField, "ptr", oCb)
+		pFnPtr = cffi_get(pField, "ptr")
+		oFn = cffi_funcptr(pFnPtr, "int", ["int", "int"])
+		assertEq(cffi_invoke(oFn, [17, 25]), 42, "callback stored in struct field is unwrapped")
+
+	func test_set_pointer_invalid_raises
+		pPtr = cffi_new("ptr")
+		nRaised = 0
+		try
+			cffi_set(pPtr, "ptr", 42)
+		catch
+			nRaised = 1
+		done
+		assertEq(nRaised, 1, "cffi_set rejects non-zero number for ptr")
+		nRaised = 0
+		try
+			cffi_set(pPtr, "ptr", [1, 2])
+		catch
+			nRaised = 1
+		done
+		assertEq(nRaised, 1, "cffi_set rejects plain list for ptr")
+
+	func test_set_pointer_string_reuses_buffer
+		pPtr = cffi_new("ptr")
+		cffi_set(pPtr, "ptr", "alpha")
+		pFirst = cffi_get(pPtr, "ptr")
+		assertEq(cffi_tostring(pFirst), "alpha", "pointer slot initial string value")
+		cffi_set(pPtr, "ptr", "bravo")
+		pSecond = cffi_get(pPtr, "ptr")
+		assertEq(cffi_tostring(pSecond), "bravo", "pointer slot overwritten string value")
+		assert(pFirst = pSecond, "pointer slot overwrite reuses one bounded buffer")
+
+		pOther = cffi_new("ptr")
+		cffi_set(pOther, "ptr", "other")
+		pOtherVal = cffi_get(pOther, "ptr")
+		assert(!(pOtherVal = pSecond), "distinct pointer slots keep separate buffers")
+		assertEq(cffi_tostring(pOtherVal), "other", "second pointer slot value intact")
+		assertEq(cffi_tostring(pSecond), "bravo", "first pointer slot value intact")
+
+		oDef = cffi_struct("StrPtrHolder", [["name", "ptr"]])
+		pHolder = cffi_struct_new(oDef)
+		pField = cffi_field(pHolder, oDef, "name")
+		cffi_set(pField, "ptr", "one")
+		pFieldFirst = cffi_get(pField, "ptr")
+		cffi_set(pField, "ptr", "two")
+		pFieldSecond = cffi_get(pField, "ptr")
+		assertEq(cffi_tostring(pFieldSecond), "two", "struct pointer field overwrite value")
+		assert(pFieldFirst = pFieldSecond, "struct pointer field overwrite reuses buffer")
+
+		cLong = ""
+		for i = 1 to 300
+			cLong += "x"
+		next
+		cffi_set(pPtr, "ptr", cLong)
+		assertEq(cffi_tostring(cffi_get(pPtr, "ptr")), cLong, "pointer slot handles longer string")
+		cffi_set(pPtr, "ptr", "tail")
+		assertEq(cffi_tostring(cffi_get(pPtr, "ptr")), "tail", "pointer slot handles shorter string")
+		assertEq(cffi_tostring(cffi_get(pOther, "ptr")), "other",
+			"growing one slot does not disturb another")
+
+	func test_invoke_plain_list_for_ptr_raises
+		oStrlen = cffi_func(oFFI.library(), "strlen", "int", ["ptr"])
+		nRaised = 0
+		try
+			cffi_invoke(oStrlen, [[1, 2, 3]])
+		catch
+			nRaised = 1
+		done
+		assertEq(nRaised, 1, "cffi_invoke rejects plain list for pointer parameter")
+
+	func test_cdef_unknown_field_type_rejected
+		pNull = cffi_nullptr()
+		n = cffi_cdef(pNull, "
+			struct HasUnknownField {
+				NoSuchFieldType123 bogus;
+				int y;
+			};
+		")
+		assertEq(n, 0, "struct with unknown field type is rejected")
+		nRaised = 0
+		try
+			cffi_typeof("HasUnknownField")
+		catch
+			nRaised = 1
+		done
+		assertEq(nRaised, 1, "struct with unknown field type is not registered")
+
+		nTypedef = cffi_cdef(pNull, "
+			typedef struct {
+				NoSuchFieldType123 bogus;
+				int y;
+			} BadTypedefStruct;
+		")
+		assertEq(nTypedef, 0, "typedef struct with unknown field type is rejected")
+		nRaised = 0
+		try
+			cffi_typeof("BadTypedefStruct")
+		catch
+			nRaised = 1
+		done
+		assertEq(nRaised, 1, "typedef struct with unknown field type is not registered")
+
+		nUnion = cffi_cdef(pNull, "
+			union HasUnknownUnionField {
+				NoSuchFieldType123 bogus;
+				int y;
+			};
+		")
+		assertEq(nUnion, 0, "union with unknown field type is rejected")
+		nRaised = 0
+		try
+			cffi_typeof("HasUnknownUnionField")
+		catch
+			nRaised = 1
+		done
+		assertEq(nRaised, 1, "union with unknown field type is not registered")
+
+	func test_struct_invalid_field_raises
+		nRaised = 0
+		try
+			cffi_struct("BadStruct", [["x", "NoSuchTypeXYZ"]])
+		catch
+			nRaised = 1
+		done
+		assertEq(nRaised, 1, "cffi_struct rejects unknown field type")
+		nRaised = 0
+		try
+			cffi_union("BadUnion", [["x", "NoSuchTypeXYZ"]])
+		catch
+			nRaised = 1
+		done
+		assertEq(nRaised, 1, "cffi_union rejects unknown field type")
+
+	func test_wstring_utf8_roundtrip
+		# UTF-8 bytes for "café 中文 😀" — avoids locale dependence on Unix
+		cUtf8 = "caf" + char(0xC3) + char(0xA9) + " " +
+			char(0xE4) + char(0xB8) + char(0xAD) +
+			char(0xE6) + char(0x96) + char(0x87) + " " +
+			char(0xF0) + char(0x9F) + char(0x98) + char(0x80)
+		pW = cffi_wstring(cUtf8)
+		assertEq(cffi_wtostring(pW), cUtf8, "UTF-8 wstring roundtrip preserves multibyte & astral chars")
+
+	func test_deref_int128_and_null_tostring
+		pNull = cffi_nullptr()
+		assertEq(cffi_tostring(pNull), "", "cffi_tostring(NULL) returns empty string")
+		assertEq(cffi_wtostring(pNull), "", "cffi_wtostring(NULL) returns empty string")
+
+		oS = cffi_struct("DerefAgg", [["x", "int"]])
+		pS = cffi_struct_new(oS)
+		nRaised = 0
+		try
+			cffi_deref(pS, "DerefAgg")
+		catch
+			nRaised = 1
+		done
+		assertEq(nRaised, 1, "cffi_deref rejects aggregate type")
+
+		try
+			p128 = cffi_new("int128")
+			cffi_set_i128(p128, "-170141183460469231731687303715884105728", NULL, 0)
+		catch
+			return  # int128 unsupported on this platform
+		done
+		assertEq(cffi_deref(p128, "int128"), "-170141183460469231731687303715884105728",
+			"cffi_deref reads exact int128")
+
+	func test_complex_callback_invoke
+		try
+			oCb = cffi_callback("test_complex_cb", "_Complex double", ["_Complex double"])
+		catch
+			return  # complex unsupported on this platform
+		done
+		oFn = cffi_funcptr(oCb, "_Complex double", ["_Complex double"])
+		aRes = cffi_invoke(oFn, [[1.0, 2.0]])
+		assert(isList(aRes) and len(aRes) >= 2, "complex callback returns [re, im]")
+		assertEq(aRes[1], 10, "complex callback re")
+		assertEq(aRes[2], 20, "complex callback im")
+
+	func test_temp_string_and_struct_return_loop
+		oTest = new FFI(cLibcPath)
+		oStrlen = oTest.cFunc("strlen", "int", ["ptr"])
+		for i = 1 to 500
+			assertEq(oTest.invoke(oStrlen, ["loop-temp-str"]), 13, "temp string strlen loop")
+		next
+		oDivDef = cffi_struct("div_t_loop", [["quot", "int"], ["rem", "int"]])
+		oDiv = oTest.cFunc("div", "div_t_loop", ["int", "int"])
+		for i = 1 to 500
+			pRes = oTest.invoke(oDiv, [17, 5])
+			assertEq(cffi_get(cffi_field(pRes, oDivDef, "quot"), "int"), 3, "div quot loop")
+			assertEq(cffi_get(cffi_field(pRes, oDivDef, "rem"), "int"), 2, "div rem loop")
+		next
+
+	func test_interior_pointer_return_survives_temp_string
+		oTest = new FFI(cLibcPath)
+		oStrchr = oTest.cFunc("strchr", "char*", ["ptr", "int"])
+		pChr = oTest.invoke(oStrchr, ["abcdef", 100])
+		assertIsPointer(pChr, "strchr returns a pointer")
+		assertEq(oTest.toString(pChr), "def", "strchr pointer into temp string stays valid")
+		oStrstr = oTest.cFunc("strstr", "char*", ["ptr", "ptr"])
+		pStr = oTest.invoke(oStrstr, ["hello world", "world"])
+		assertIsPointer(pStr, "strstr returns a pointer")
+		assertEq(oTest.toString(pStr), "world", "strstr pointer into temp string stays valid")
+
+	func test_cdef_union_inline_array_layout
+		oTest = new FFI(cLibcPath)
+		n = oTest.cdef("union InlineArrUnion { char data[16]; int i; };")
+		assertEq(n, 1, "inline array union parsed")
+		t = cffi_typeof("InlineArrUnion")
+		assertEq(cffi_union_size(t), 16, "union with char[16] must be 16 bytes")
+		assertEq(cffi_field_offset(t, "data"), 0, "InlineArrUnion.data offset")
+		assertEq(cffi_field_offset(t, "i"), 0, "InlineArrUnion.i offset")
+
+	func test_highlevel_inline_array_fields
+		tBuf = cffi_struct("HLInlineArrBuf", [
+			["data", "char[16]"],
+			["size", "int"]
+		])
+		assertEq(cffi_struct_size(tBuf), 20, "high-level struct char[16] size")
+		assertEq(cffi_field_offset(tBuf, "data"), 0, "high-level array field offset")
+		assertEq(cffi_field_offset(tBuf, "size"), 16, "field after high-level array offset")
+		pBuf = cffi_struct_new(tBuf)
+		pData = cffi_field(pBuf, tBuf, "data")
+		for i = 0 to 15
+			cffi_set(cffi_offset(pData, i), "char", 65 + i)
+		next
+		pSize = cffi_field(pBuf, tBuf, "size")
+		cffi_set(pSize, "int", 1234)
+		for i = 0 to 15
+			assertEq(cffi_get(cffi_offset(pData, i), "char"), 65 + i, "struct array elements intact")
+		next
+		assertEq(cffi_get(pSize, "int"), 1234, "field after struct array intact")
+
+		tMat = cffi_struct("HLInlineMat", [
+			["m", "int[2][3]"],
+			["tag", "int"]
+		])
+		assertEq(cffi_struct_size(tMat), 28, "high-level multi-dim array size")
+		assertEq(cffi_field_offset(tMat, "tag"), 24, "tag after multi-dim array offset")
+
+		tSpaced = cffi_struct("HLInlineSpaced", [
+			["m", "int [2] [3]"],
+			["tag", "int"]
+		])
+		assertEq(cffi_struct_size(tSpaced), 28, "spaced array syntax size")
+		assertEq(cffi_field_offset(tSpaced, "tag"), 24, "spaced array syntax offset")
+
+		tPtrArr = cffi_struct("HLPtrArr", [
+			["items", "char*[4]"],
+			["count", "int"]
+		])
+		nPtrSize = cffi_sizeof("ptr")
+		assertEq(cffi_field_offset(tPtrArr, "count"), 4 * nPtrSize, "pointer array field offset")
+		assert(cffi_struct_size(tPtrArr) >= 4 * nPtrSize + cffi_sizeof("int"),
+			"pointer array contributes to struct size")
+
+		tUnion = cffi_union("HLInlineArrUnion", [
+			["data", "char[16]"],
+			["i", "int"]
+		])
+		assertEq(cffi_union_size(tUnion), 16, "high-level union char[16] size")
+		assertEq(cffi_field_offset(tUnion, "data"), 0, "high-level union array offset")
+		assertEq(cffi_field_offset(tUnion, "i"), 0, "high-level union scalar offset")
+		pUnion = cffi_union_new(tUnion)
+		pUData = cffi_field(pUnion, tUnion, "data")
+		for i = 0 to 15
+			cffi_set(cffi_offset(pUData, i), "char", 97 + i)
+		next
+		for i = 0 to 15
+			assertEq(cffi_get(cffi_offset(pUData, i), "char"), 97 + i, "union array elements intact")
+		next
+		pUI = cffi_field(pUnion, tUnion, "i")
+		cffi_set(pUI, "int", 0x41424344)
+		assertEq(cffi_get(pUI, "int"), 0x41424344, "union scalar field intact")
+
+		tUMat = cffi_union("HLInlineArrUnionMat", [
+			["m", "int[2][3]"],
+			["d", "double"]
+		])
+		assertEq(cffi_union_size(tUMat), 24, "high-level union multi-dim array size")
+
+	func test_variadic_double_promotion
+		oTest = new FFI(cLibcPath)
+		if isWindows()
+			oTest.cdef("int _snprintf(char*, unsigned long, const char*, ...);")
+			oTest.bindAll()
+			pBuf = oTest.allocArray("char", 64)
+			_snprintf(pBuf, 64, "%.2f", 3.0)
+			assertEq(oTest.toString(pBuf), "3.00", "whole double stays double for %f")
+			_snprintf(pBuf, 64, "%d", 3.0)
+			assertEq(oTest.toString(pBuf), "3", "whole double still promotes to int for %d")
+		else
+			oTest.cdef("int snprintf(char*, unsigned long, const char*, ...);")
+			oTest.bindAll()
+			pBuf = oTest.allocArray("char", 64)
+			snprintf(pBuf, 64, "%.2f", 3.0)
+			assertEq(oTest.toString(pBuf), "3.00", "whole double stays double for %f")
+			snprintf(pBuf, 64, "%d", 3.0)
+			assertEq(oTest.toString(pBuf), "3", "whole double still promotes to int for %d")
+			snprintf(pBuf, 64, "%*.*f", 8, 2, 3.0)
+			assertEq(oTest.toString(pBuf), "    3.00", "star width/precision with double")
+		ok
