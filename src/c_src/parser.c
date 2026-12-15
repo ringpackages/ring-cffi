@@ -476,6 +476,14 @@ static bool cparser_parse_struct(CParser *p, bool is_union, bool is_typedef)
 	cparser_match_exact(p, ";");
 
 	if (name[0]) {
+		for (size_t i = 0; i < field_count; i++) {
+			if (!ffi_type_parse(p->ctx, fields[i].type)) {
+				ffi_set_error(p->ctx, "Unknown field type '%s' for field '%s'", fields[i].type,
+							  fields[i].name);
+				free(fields);
+				return false;
+			}
+		}
 		if (is_union) {
 			FFI_UnionType *ut =
 				(FFI_UnionType *)ring_state_malloc(p->ctx->ring_state, sizeof(FFI_UnionType));
@@ -1046,7 +1054,8 @@ static void cparser_parse(CParser *p)
 					break;
 				if (cparser_peek(p, "{")) {
 					p->pos = before_name;
-					cparser_parse_struct(p, false, false);
+					if (!cparser_parse_struct(p, false, false) && p->ctx->error_msg[0] != '\0')
+						break;
 					continue;
 				}
 			}
@@ -1064,7 +1073,8 @@ static void cparser_parse(CParser *p)
 					break;
 				if (cparser_peek(p, "{")) {
 					p->pos = before_name;
-					cparser_parse_struct(p, true, false);
+					if (!cparser_parse_struct(p, true, false) && p->ctx->error_msg[0] != '\0')
+						break;
 					continue;
 				}
 			}

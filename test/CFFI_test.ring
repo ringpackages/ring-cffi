@@ -447,6 +447,7 @@ class CFFITest
 		run("test_interior_pointer_return_survives_temp_string", :test_interior_pointer_return_survives_temp_string)
 		run("test_cdef_union_inline_array_layout", :test_cdef_union_inline_array_layout)
 		run("test_variadic_double_promotion", :test_variadic_double_promotion)
+		run("test_cdef_unknown_field_type_rejected", :test_cdef_unknown_field_type_rejected)
 		? ""
 
 		# Cleanup
@@ -2378,6 +2379,53 @@ class CFFITest
 			nRaised = 1
 		done
 		assertEq(nRaised, 1, "cffi_invoke rejects plain list for pointer parameter")
+
+	func test_cdef_unknown_field_type_rejected
+		pNull = cffi_nullptr()
+		n = cffi_cdef(pNull, "
+			struct HasUnknownField {
+				NoSuchFieldType123 bogus;
+				int y;
+			};
+		")
+		assertEq(n, 0, "struct with unknown field type is rejected")
+		nRaised = 0
+		try
+			cffi_typeof("HasUnknownField")
+		catch
+			nRaised = 1
+		done
+		assertEq(nRaised, 1, "struct with unknown field type is not registered")
+
+		nTypedef = cffi_cdef(pNull, "
+			typedef struct {
+				NoSuchFieldType123 bogus;
+				int y;
+			} BadTypedefStruct;
+		")
+		assertEq(nTypedef, 0, "typedef struct with unknown field type is rejected")
+		nRaised = 0
+		try
+			cffi_typeof("BadTypedefStruct")
+		catch
+			nRaised = 1
+		done
+		assertEq(nRaised, 1, "typedef struct with unknown field type is not registered")
+
+		nUnion = cffi_cdef(pNull, "
+			union HasUnknownUnionField {
+				NoSuchFieldType123 bogus;
+				int y;
+			};
+		")
+		assertEq(nUnion, 0, "union with unknown field type is rejected")
+		nRaised = 0
+		try
+			cffi_typeof("HasUnknownUnionField")
+		catch
+			nRaised = 1
+		done
+		assertEq(nRaised, 1, "union with unknown field type is not registered")
 
 	func test_struct_invalid_field_raises
 		nRaised = 0
