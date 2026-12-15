@@ -25,9 +25,16 @@ FFI_Context *ffi_context_new(RingState *state, VM *vm)
 	ctx->structs = ring_hashtable_new_gc(state);
 	ctx->unions = ring_hashtable_new_gc(state);
 	ctx->enums = ring_hashtable_new_gc(state);
+	ctx->typedefs = ring_hashtable_new_gc(state);
 	ctx->type_cache = ring_hashtable_new_gc(state);
 	ctx->cdef_funcs = ring_hashtable_new_gc(state);
 	ctx->gc_list = ring_list_new_gc(state, 0);
+
+	if (!ctx->structs || !ctx->unions || !ctx->enums || !ctx->typedefs || !ctx->type_cache ||
+		!ctx->cdef_funcs || !ctx->gc_list) {
+		ffi_context_free(state, ctx);
+		return NULL;
+	}
 
 	g_ffi_ctx = ctx;
 	return ctx;
@@ -194,6 +201,8 @@ void ffi_context_free(void *state, void *ptr)
 		ring_hashtable_delete_gc(pRingState, ctx->unions);
 	if (ctx->enums)
 		ring_hashtable_delete_gc(pRingState, ctx->enums);
+	if (ctx->typedefs)
+		ring_hashtable_delete_gc(pRingState, ctx->typedefs);
 	if (ctx->type_cache)
 		ring_hashtable_delete_gc(pRingState, ctx->type_cache);
 	if (ctx->cdef_funcs)
@@ -207,14 +216,21 @@ void ffi_context_free(void *state, void *ptr)
 		g_ffi_ctx = NULL;
 }
 
-void cdef_funcs_set(FFI_Context *ctx, const char *key, void *value)
+void ffi_ht_set_ptr(FFI_Context *ctx, HashTable *ht, const char *key, void *value)
 {
-	HashItem *item = ring_hashtable_finditem_gc(ctx->ring_state, ctx->cdef_funcs, key);
+	if (!ctx || !ht || !key)
+		return;
+	HashItem *item = ring_hashtable_finditem_gc(ctx->ring_state, ht, key);
 	if (item && item->nItemType == RING_HASHITEMTYPE_POINTER) {
 		item->HashValue.pValue = value;
 	} else {
-		ring_hashtable_newpointer_gc(ctx->ring_state, ctx->cdef_funcs, key, value);
+		ring_hashtable_newpointer_gc(ctx->ring_state, ht, key, value);
 	}
+}
+
+void cdef_funcs_set(FFI_Context *ctx, const char *key, void *value)
+{
+	ffi_ht_set_ptr(ctx, ctx->cdef_funcs, key, value);
 }
 
 FFI_Context *get_or_create_context(void *pPointer)
@@ -231,7 +247,10 @@ FFI_Context *get_or_create_context(void *pPointer)
 		List *pVar = ring_list_getlist(rootScope, i);
 		const char *varName = ring_list_getstring(pVar, RING_VAR_NAME);
 		if (strcmp(varName, "__cffi_ctx") == 0) {
-			g_ffi_ctx = (FFI_Context *)ring_list_getpointer(pVar, RING_VAR_VALUE);
+			FFI_Context *found = (FFI_Context *)ring_list_getpointer(pVar, RING_VAR_VALUE);
+			if (!found)
+				return NULL;
+			g_ffi_ctx = found;
 			g_ffi_ctx->vm = vm;
 			return g_ffi_ctx;
 		}

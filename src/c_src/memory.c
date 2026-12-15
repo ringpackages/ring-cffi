@@ -70,11 +70,20 @@ RING_FUNC(ring_cffi_new)
 	}
 
 	FFI_Context *ctx = get_or_create_context(pPointer);
+	if (!ctx) {
+		RING_API_ERROR("Out of memory creating FFI context");
+		return;
+	}
 	const char *type_name = RING_API_GETSTRING(1);
 	size_t count = 1;
 
 	if (RING_API_PARACOUNT >= 2 && RING_API_ISNUMBER(2)) {
-		count = (size_t)RING_API_GETNUMBER(2);
+		double raw_count = RING_API_GETNUMBER(2);
+		if (raw_count < 0) {
+			RING_API_ERROR("ffi_new: count must be non-negative");
+			return;
+		}
+		count = (size_t)raw_count;
 	}
 
 	FFI_Type *type = ffi_type_parse(ctx, type_name);
@@ -130,6 +139,10 @@ RING_FUNC(ring_cffi_string)
 	}
 
 	FFI_Context *ctx = get_or_create_context(pPointer);
+	if (!ctx) {
+		RING_API_ERROR("Out of memory creating FFI context");
+		return;
+	}
 	const char *str = RING_API_GETSTRING(1);
 
 	char *copy = ffi_string_new(ctx, str);
@@ -158,8 +171,10 @@ RING_FUNC(ring_cffi_tostring)
 
 	List *pList = RING_API_GETLIST(1);
 	char *ptr = (char *)ring_list_getpointer(pList, RING_CPOINTER_POINTER);
-	if (!ptr)
+	if (!ptr) {
+		RING_API_RETSTRING("");
 		return;
+	}
 
 	RING_API_RETSTRING(ptr);
 }
@@ -226,6 +241,10 @@ RING_FUNC(ring_cffi_string_array)
 	}
 
 	FFI_Context *ctx = get_or_create_context(pPointer);
+	if (!ctx) {
+		RING_API_ERROR("Out of memory creating FFI context");
+		return;
+	}
 	List *str_list = RING_API_GETLIST(1);
 	int count = ring_list_getsize(str_list);
 
@@ -256,6 +275,69 @@ RING_FUNC(ring_cffi_string_array)
 	RING_API_RETCPOINTER(arr, "FFI_Ptr");
 }
 
+#ifndef _WIN32
+static uint32_t utf8_decode_one(const unsigned char **p)
+{
+	const unsigned char *s = *p;
+	unsigned char c = s[0];
+	if (c < 0x80) {
+		*p = s + 1;
+		return c;
+	}
+	if ((c & 0xE0) == 0xC0 && (s[1] & 0xC0) == 0x80) {
+		uint32_t cp = ((uint32_t)(c & 0x1F) << 6) | (uint32_t)(s[1] & 0x3F);
+		if (cp >= 0x80) {
+			*p = s + 2;
+			return cp;
+		}
+	} else if ((c & 0xF0) == 0xE0 && (s[1] & 0xC0) == 0x80 && (s[2] & 0xC0) == 0x80) {
+		uint32_t cp = ((uint32_t)(c & 0x0F) << 12) | ((uint32_t)(s[1] & 0x3F) << 6) |
+					  (uint32_t)(s[2] & 0x3F);
+		if (cp >= 0x800 && !(cp >= 0xD800 && cp <= 0xDFFF)) {
+			*p = s + 3;
+			return cp;
+		}
+	} else if ((c & 0xF8) == 0xF0 && (s[1] & 0xC0) == 0x80 && (s[2] & 0xC0) == 0x80 &&
+			   (s[3] & 0xC0) == 0x80) {
+		uint32_t cp = ((uint32_t)(c & 0x07) << 18) | ((uint32_t)(s[1] & 0x3F) << 12) |
+					  ((uint32_t)(s[2] & 0x3F) << 6) | (uint32_t)(s[3] & 0x3F);
+		if (cp >= 0x10000 && cp <= 0x10FFFF) {
+			*p = s + 4;
+			return cp;
+		}
+	}
+	*p = s + 1;
+	return 0xFFFD;
+}
+
+static size_t utf8_encode_one(uint32_t cp, char out[4])
+{
+	if (cp < 0x80) {
+		out[0] = (char)cp;
+		return 1;
+	} else if (cp < 0x800) {
+		out[0] = (char)(0xC0 | (cp >> 6));
+		out[1] = (char)(0x80 | (cp & 0x3F));
+		return 2;
+	} else if (cp < 0x10000) {
+		out[0] = (char)(0xE0 | (cp >> 12));
+		out[1] = (char)(0x80 | ((cp >> 6) & 0x3F));
+		out[2] = (char)(0x80 | (cp & 0x3F));
+		return 3;
+	} else if (cp <= 0x10FFFF) {
+		out[0] = (char)(0xF0 | (cp >> 18));
+		out[1] = (char)(0x80 | ((cp >> 12) & 0x3F));
+		out[2] = (char)(0x80 | ((cp >> 6) & 0x3F));
+		out[3] = (char)(0x80 | (cp & 0x3F));
+		return 4;
+	}
+	out[0] = (char)0xEF;
+	out[1] = (char)0xBF;
+	out[2] = (char)0xBD;
+	return 3;
+}
+#endif
+
 RING_FUNC(ring_cffi_wstring)
 {
 	if (RING_API_PARACOUNT < 1 || !RING_API_ISSTRING(1)) {
@@ -264,12 +346,16 @@ RING_FUNC(ring_cffi_wstring)
 	}
 
 	FFI_Context *ctx = get_or_create_context(pPointer);
+	if (!ctx) {
+		RING_API_ERROR("Out of memory creating FFI context");
+		return;
+	}
 	const char *str = RING_API_GETSTRING(1);
-	size_t len = strlen(str);
 
 #ifdef _WIN32
+	size_t len = strlen(str);
 	int wlen = MultiByteToWideChar(CP_UTF8, 0, str, (int)len, NULL, 0);
-	if (wlen == 0) {
+	if (wlen == 0 && len > 0) {
 		RING_API_ERROR("ffi_wstring: conversion failed");
 		return;
 	}
@@ -278,19 +364,34 @@ RING_FUNC(ring_cffi_wstring)
 		RING_API_ERROR("ffi_wstring: out of memory");
 		return;
 	}
-	MultiByteToWideChar(CP_UTF8, 0, str, (int)len, wbuf, wlen);
+	if (wlen > 0)
+		MultiByteToWideChar(CP_UTF8, 0, str, (int)len, wbuf, wlen);
 	wbuf[wlen] = L'\0';
 #else
-	size_t wlen = mbstowcs(NULL, str, 0);
-	if (wlen == (size_t)-1) {
-		wlen = len;
+	const unsigned char *p = (const unsigned char *)str;
+	size_t wlen = 0;
+	while (*p) {
+		uint32_t cp = utf8_decode_one(&p);
+		wlen += (sizeof(wchar_t) == 2 && cp > 0xFFFF) ? 2 : 1;
 	}
 	wchar_t *wbuf = (wchar_t *)ring_state_calloc(ctx->ring_state, 1, sizeof(wchar_t) * (wlen + 1));
 	if (!wbuf) {
 		RING_API_ERROR("ffi_wstring: out of memory");
 		return;
 	}
-	mbstowcs(wbuf, str, wlen + 1);
+	p = (const unsigned char *)str;
+	size_t idx = 0;
+	while (*p) {
+		uint32_t cp = utf8_decode_one(&p);
+		if (sizeof(wchar_t) == 2 && cp > 0xFFFF) {
+			cp -= 0x10000;
+			wbuf[idx++] = (wchar_t)(0xD800 + (cp >> 10));
+			wbuf[idx++] = (wchar_t)(0xDC00 + (cp & 0x3FF));
+		} else {
+			wbuf[idx++] = (wchar_t)cp;
+		}
+	}
+	wbuf[idx] = L'\0';
 #endif
 
 	RING_API_RETMANAGEDCPOINTER(wbuf, "FFI_Ptr", ffi_gc_free_ptr);
@@ -304,15 +405,23 @@ RING_FUNC(ring_cffi_wtostring)
 	}
 
 	FFI_Context *ctx = get_or_create_context(pPointer);
+	if (!ctx) {
+		RING_API_ERROR("Out of memory creating FFI context");
+		return;
+	}
 	List *pList = RING_API_GETLIST(1);
 	wchar_t *wptr = (wchar_t *)ring_list_getpointer(pList, RING_CPOINTER_POINTER);
-	if (!wptr)
+	if (!wptr) {
+		RING_API_RETSTRING("");
 		return;
+	}
 
 #ifdef _WIN32
 	int mblen = WideCharToMultiByte(CP_UTF8, 0, wptr, -1, NULL, 0, NULL, NULL);
-	if (mblen == 0)
+	if (mblen == 0) {
+		RING_API_RETSTRING("");
 		return;
+	}
 	char *buf = (char *)ring_state_malloc(ctx->ring_state, mblen);
 	if (!buf)
 		return;
@@ -320,14 +429,35 @@ RING_FUNC(ring_cffi_wtostring)
 	RING_API_RETSTRING(buf);
 	ring_state_free(ctx->ring_state, buf);
 #else
-	size_t mblen = wcstombs(NULL, wptr, 0);
-	if (mblen == (size_t)-1)
-		return;
+	size_t mblen = 0;
+	for (size_t i = 0; wptr[i] != L'\0'; i++) {
+		uint32_t cp = (uint32_t)wptr[i];
+		if (sizeof(wchar_t) == 2 && cp >= 0xD800 && cp <= 0xDBFF &&
+			wptr[i + 1] >= 0xDC00 && wptr[i + 1] <= 0xDFFF) {
+			cp = 0x10000 + (((cp - 0xD800) << 10) | ((uint32_t)wptr[i + 1] - 0xDC00));
+			i++;
+		} else if (sizeof(wchar_t) == 2 && cp >= 0xD800 && cp <= 0xDFFF) {
+			cp = 0xFFFD;
+		}
+		char tmp[4];
+		mblen += utf8_encode_one(cp, tmp);
+	}
 	char *buf = (char *)ring_state_malloc(ctx->ring_state, mblen + 1);
 	if (!buf)
 		return;
-	wcstombs(buf, wptr, mblen + 1);
-	buf[mblen] = '\0';
+	size_t off = 0;
+	for (size_t i = 0; wptr[i] != L'\0'; i++) {
+		uint32_t cp = (uint32_t)wptr[i];
+		if (sizeof(wchar_t) == 2 && cp >= 0xD800 && cp <= 0xDBFF &&
+			wptr[i + 1] >= 0xDC00 && wptr[i + 1] <= 0xDFFF) {
+			cp = 0x10000 + (((cp - 0xD800) << 10) | ((uint32_t)wptr[i + 1] - 0xDC00));
+			i++;
+		} else if (sizeof(wchar_t) == 2 && cp >= 0xD800 && cp <= 0xDFFF) {
+			cp = 0xFFFD;
+		}
+		off += utf8_encode_one(cp, buf + off);
+	}
+	buf[off] = '\0';
 	RING_API_RETSTRING(buf);
 	ring_state_free(ctx->ring_state, buf);
 #endif
@@ -346,6 +476,10 @@ RING_FUNC(ring_cffi_get)
 	}
 
 	FFI_Context *ctx = get_or_create_context(pPointer);
+	if (!ctx) {
+		RING_API_ERROR("Out of memory creating FFI context");
+		return;
+	}
 	List *pList = RING_API_GETLIST(1);
 	void *ptr = ring_list_getpointer(pList, RING_CPOINTER_POINTER);
 	if (!ptr) {
@@ -410,6 +544,10 @@ RING_FUNC(ring_cffi_set)
 	}
 
 	FFI_Context *ctx = get_or_create_context(pPointer);
+	if (!ctx) {
+		RING_API_ERROR("Out of memory creating FFI context");
+		return;
+	}
 	List *pList = RING_API_GETLIST(1);
 	void *ptr = ring_list_getpointer(pList, RING_CPOINTER_POINTER);
 	if (!ptr) {
@@ -462,6 +600,9 @@ RING_FUNC(ring_cffi_set)
 		if (RING_API_ISCPOINTER(3)) {
 			List *valList = RING_API_GETLIST(3);
 			val = ring_list_getpointer(valList, RING_CPOINTER_POINTER);
+			const char *val_type = ring_list_getstring(valList, RING_CPOINTER_TYPE);
+			if (val_type && strcmp(val_type, "FFI_Callback") == 0 && val)
+				val = ((FFI_Callback *)val)->code_ptr;
 		} else if (RING_API_ISSTRING(3)) {
 			const char *raw_str = RING_API_GETSTRING(3);
 			val = (void *)ffi_string_new(ctx, raw_str);
@@ -472,20 +613,19 @@ RING_FUNC(ring_cffi_set)
 			ring_list_addcustomringpointer_gc(ctx->ring_state, ctx->gc_list, val, ffi_gc_free_ptr);
 		} else if (RING_API_ISNUMBER(3) && RING_API_GETNUMBER(3) == 0) {
 			val = NULL;
+		} else {
+			RING_API_ERROR("ffi_set: pointer field requires a pointer, string, or 0");
+			return;
 		}
 		*(void **)elem_ptr = val;
 	} else if (RING_API_ISNUMBER(3)) {
 		double val = RING_API_GETNUMBER(3);
 		ffi_write_typed_value(elem_ptr, type, val);
 	} else if (RING_API_ISSTRING(3) && ffi_is_64bit_int(type->kind)) {
-		const char *str = RING_API_GETSTRING(3);
-		if (type->kind == FFI_KIND_UINT64 || type->kind == FFI_KIND_ULONGLONG ||
-			(type->kind == FFI_KIND_SIZE_T && sizeof(size_t) == 8) ||
-			(type->kind == FFI_KIND_UINTPTR_T && sizeof(uintptr_t) == 8) ||
-			(type->kind == FFI_KIND_ULONG && sizeof(unsigned long) == 8)) {
-			*(uint64_t *)elem_ptr = (uint64_t)strtoull(str, NULL, 10);
-		} else {
-			*(int64_t *)elem_ptr = (int64_t)strtoll(str, NULL, 10);
+		if (!ffi_parse_i64(RING_API_GETSTRING(3), elem_ptr,
+						   ffi_is_unsigned_64bit_int(type->kind))) {
+			RING_API_ERROR("ffi_set: invalid or out-of-range 64-bit integer string value");
+			return;
 		}
 	} else if (RING_API_ISSTRING(3) && type->kind == FFI_KIND_LONGDOUBLE) {
 		if (!ffi_parse_ld(RING_API_GETSTRING(3), (long double *)elem_ptr)) {
@@ -501,50 +641,63 @@ RING_FUNC(ring_cffi_set)
 RING_FUNC(ring_cffi_get_i64)
 {
 	if (RING_API_PARACOUNT < 1 || !RING_API_ISCPOINTER(1)) {
-		RING_API_ERROR("ffi_get_i64(ptr [, index]) expects a pointer");
+		RING_API_ERROR("ffi_get_i64(ptr [, index [, is_unsigned]]) expects a pointer");
 		return;
 	}
 
 	List *pList = RING_API_GETLIST(1);
-	int64_t *ptr = (int64_t *)ring_list_getpointer(pList, RING_CPOINTER_POINTER);
+	void *ptr = ring_list_getpointer(pList, RING_CPOINTER_POINTER);
 	if (!ptr) {
 		RING_API_ERROR("ffi_get_i64: null pointer");
 		return;
 	}
 
 	size_t index = 0;
+	bool is_unsigned = false;
 	if (RING_API_PARACOUNT >= 2 && RING_API_ISNUMBER(2)) {
 		index = (size_t)RING_API_GETNUMBER(2);
 	}
+	if (RING_API_PARACOUNT >= 3 && RING_API_ISNUMBER(3)) {
+		is_unsigned = RING_API_GETNUMBER(3) != 0;
+	}
 
 	char buf[64];
-	snprintf(buf, sizeof(buf), "%lld", (long long)ptr[index]);
+	if (is_unsigned)
+		snprintf(buf, sizeof(buf), "%llu", (unsigned long long)((uint64_t *)ptr)[index]);
+	else
+		snprintf(buf, sizeof(buf), "%lld", (long long)((int64_t *)ptr)[index]);
 	RING_API_RETSTRING(buf);
 }
 
 RING_FUNC(ring_cffi_set_i64)
 {
 	if (RING_API_PARACOUNT < 2 || !RING_API_ISCPOINTER(1) || !RING_API_ISSTRING(2)) {
-		RING_API_ERROR("ffi_set_i64(ptr, value_str [, index]) expects pointer and string");
+		RING_API_ERROR(
+			"ffi_set_i64(ptr, value_str [, index [, is_unsigned]]) expects pointer and string");
 		return;
 	}
 
 	List *pList = RING_API_GETLIST(1);
-	int64_t *ptr = (int64_t *)ring_list_getpointer(pList, RING_CPOINTER_POINTER);
+	void *ptr = ring_list_getpointer(pList, RING_CPOINTER_POINTER);
 	if (!ptr) {
 		RING_API_ERROR("ffi_set_i64: null pointer");
 		return;
 	}
 
 	const char *val_str = RING_API_GETSTRING(2);
-	int64_t val = (int64_t)strtoll(val_str, NULL, 10);
-
 	size_t index = 0;
+	bool is_unsigned = false;
 	if (RING_API_PARACOUNT >= 3 && RING_API_ISNUMBER(3)) {
 		index = (size_t)RING_API_GETNUMBER(3);
 	}
+	if (RING_API_PARACOUNT >= 4 && RING_API_ISNUMBER(4)) {
+		is_unsigned = RING_API_GETNUMBER(4) != 0;
+	}
 
-	ptr[index] = val;
+	if (!ffi_parse_i64(val_str, (char *)ptr + index * sizeof(uint64_t), is_unsigned)) {
+		RING_API_ERROR("ffi_set_i64: invalid or out-of-range 64-bit integer value");
+		return;
+	}
 }
 
 RING_FUNC(ring_cffi_get_i128)
@@ -669,6 +822,10 @@ RING_FUNC(ring_cffi_deref)
 	}
 
 	FFI_Context *ctx = get_or_create_context(pPointer);
+	if (!ctx) {
+		RING_API_ERROR("Out of memory creating FFI context");
+		return;
+	}
 	List *pList = RING_API_GETLIST(1);
 	void *ptr = ring_list_getpointer(pList, RING_CPOINTER_POINTER);
 	if (!ptr) {
@@ -684,7 +841,13 @@ RING_FUNC(ring_cffi_deref)
 			return;
 		}
 
-		if (type->kind == FFI_KIND_STRING && type->pointer_depth == 0) {
+		if (ffi_is_int128(type->kind)) {
+			char buf[64];
+			ffi_format_i128(buf, sizeof(buf), ptr, type->kind == FFI_KIND_UINT128);
+			RING_API_RETSTRING(buf);
+		} else if (ffi_kind_is_aggregate(type->kind)) {
+			RING_API_ERROR("ffi_deref: complex/struct/union types are not scalar");
+		} else if (type->kind == FFI_KIND_STRING && type->pointer_depth == 0) {
 			char *str_val = *(char **)ptr;
 			if (str_val)
 				RING_API_RETSTRING(str_val);

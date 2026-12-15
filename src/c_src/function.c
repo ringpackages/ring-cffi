@@ -130,6 +130,10 @@ RING_FUNC(ring_cffi_func)
 	}
 
 	FFI_Context *ctx = get_or_create_context(pPointer);
+	if (!ctx) {
+		RING_API_ERROR("Out of memory creating FFI context");
+		return;
+	}
 	List *pList = RING_API_GETLIST(1);
 	FFI_Library *lib = (FFI_Library *)ring_list_getpointer(pList, RING_CPOINTER_POINTER);
 	if (!lib) {
@@ -208,6 +212,10 @@ RING_FUNC(ring_cffi_funcptr)
 	}
 
 	FFI_Context *ctx = get_or_create_context(pPointer);
+	if (!ctx) {
+		RING_API_ERROR("Out of memory creating FFI context");
+		return;
+	}
 	List *pList = RING_API_GETLIST(1);
 	void *ptr = ring_list_getpointer(pList, RING_CPOINTER_POINTER);
 	if (!ptr) {
@@ -238,7 +246,10 @@ RING_FUNC(ring_cffi_funcptr)
 		}
 		func_ptr = func_ptr_var;
 	} else if (RING_API_ISSTRING(2)) {
-		func_ptr = ptr;
+		if (ptr_type && strcmp(ptr_type, "FFI_Callback") == 0)
+			func_ptr = ((FFI_Callback *)ptr)->code_ptr;
+		else
+			func_ptr = ptr;
 		ret_type_str = RING_API_GETSTRING(2);
 		type_start_param = 3;
 	} else {

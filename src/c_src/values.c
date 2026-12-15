@@ -338,27 +338,25 @@ void ffi_push_to_ring(VM *vm, void *src, FFI_Type *type, bool is_ffi_arg)
 		ffi_format_i128(buf, sizeof(buf), src, type->kind == FFI_KIND_UINT128);
 		ring_vm_api_retstring(vm, buf);
 	} else if (ffi_is_64bit_int(type->kind)) {
-		uint64_t uval;
-		int64_t ival;
-		int is_unsigned = (type->kind == FFI_KIND_UINT64 || type->kind == FFI_KIND_ULONGLONG ||
-						   (type->kind == FFI_KIND_SIZE_T && sizeof(size_t) == 8) ||
-						   (type->kind == FFI_KIND_UINTPTR_T && sizeof(uintptr_t) == 8) ||
-						   (type->kind == FFI_KIND_ULONG && sizeof(unsigned long) == 8));
+		bool is_unsigned = ffi_is_unsigned_64bit_int(type->kind);
 		if (is_unsigned) {
-			uval = *(uint64_t *)src;
-		} else {
-			ival = *(int64_t *)src;
-			uval = (uint64_t)ival;
-		}
-		if (uval <= (1ULL << 53)) {
-			ring_vm_api_retnumber(vm, is_unsigned ? (double)uval : (double)ival);
-		} else {
-			char buf[32];
-			if (is_unsigned)
+			uint64_t uval = *(uint64_t *)src;
+			if (uval <= (1ULL << 53)) {
+				ring_vm_api_retnumber(vm, (double)uval);
+			} else {
+				char buf[32];
 				snprintf(buf, sizeof(buf), "%llu", (unsigned long long)uval);
-			else
+				ring_vm_api_retstring(vm, buf);
+			}
+		} else {
+			int64_t ival = *(int64_t *)src;
+			if (ival >= -(1LL << 53) && ival <= (1LL << 53)) {
+				ring_vm_api_retnumber(vm, (double)ival);
+			} else {
+				char buf[32];
 				snprintf(buf, sizeof(buf), "%lld", (long long)ival);
-			ring_vm_api_retstring(vm, buf);
+				ring_vm_api_retstring(vm, buf);
+			}
 		}
 	} else {
 		if (is_ffi_arg) {
@@ -422,7 +420,7 @@ void ffi_push_return_value(VM *vm, void *result_ptr, FFI_Type *rtype)
 
 void ffi_push_struct_return(FFI_Context *ctx, VM *vm, void *src, FFI_Type *rtype)
 {
-	/* Copy the struct bytes into a GC-managed blob and hand it to Ring as an
+	/* Copy the struct bytes into a Ring-managed blob and hand it to Ring as an
 	   FFI pointer. Field access goes through cffi_field + cffi_get/set; the
 	   same blob can be passed back into a function that takes the struct by
 	   value (ffi_store_arg copies it again). */
@@ -433,14 +431,13 @@ void ffi_push_struct_return(FFI_Context *ctx, VM *vm, void *src, FFI_Type *rtype
 		return;
 	}
 	memcpy(copy, src, size);
-	ring_list_addcustomringpointer_gc(ctx->ring_state, ctx->gc_list, copy, ffi_gc_free_ptr);
 	const char *name = "FFI_Ptr";
 	if (rtype->kind == FFI_KIND_STRUCT && rtype->info.struct_type && rtype->info.struct_type->name)
 		name = rtype->info.struct_type->name;
 	else if (rtype->kind == FFI_KIND_UNION && rtype->info.union_type &&
 			 rtype->info.union_type->name)
 		name = rtype->info.union_type->name;
-	ring_vm_api_retcpointer(vm, copy, name);
+	ring_vm_api_retcpointer2(vm, copy, name, ffi_gc_free_ptr);
 }
 
 void ffi_push_complex_return(FFI_Context *ctx, VM *vm, void *src, FFI_Type *rtype)
@@ -480,35 +477,59 @@ bool ffi_parse_bitfield_tag(const char *tag, FFI_TypeKind *kind, int *bit_off, i
 	return false;
 }
 
+static bool ffi_bitfield_kind_is_signed(FFI_TypeKind kind)
+{
+	switch (kind) {
+	case FFI_KIND_INT8:
+	case FFI_KIND_SCHAR:
+	case FFI_KIND_CHAR:
+	case FFI_KIND_INT16:
+	case FFI_KIND_SHORT:
+	case FFI_KIND_INT32:
+	case FFI_KIND_INT:
+	case FFI_KIND_LONG:
+	case FFI_KIND_INT64:
+	case FFI_KIND_LONGLONG:
+	case FFI_KIND_SSIZE_T:
+	case FFI_KIND_INTPTR_T:
+	case FFI_KIND_PTRDIFF_T:
+		return true;
+	default:
+		return false;
+	}
+}
+
 void ffi_read_bitfield(VM *vm, FFI_Context *ctx, void *ptr, FFI_TypeKind bf_kind, int bit_off,
 					   int bit_w)
 {
-	FFI_Type *bf_type = ffi_type_primitive(ctx, bf_kind);
-	if (!bf_type) {
-		ring_vm_error(vm, "ffi_get: bitfield type unknown");
+	(void)ctx;
+	size_t sz = ffi_get_primitive_size(bf_kind);
+	if (sz != 1 && sz != 2 && sz != 4 && sz != 8) {
+		ring_vm_error(vm, "ffi_get: unsupported bitfield type");
+		return;
+	}
+	if (bit_off < 0 || bit_w <= 0 || bit_off >= 64 || bit_w > 64 || bit_off + bit_w > 64) {
+		ring_vm_error(vm, "ffi_get: bitfield range out of bounds");
 		return;
 	}
 
 	uint64_t raw = 0;
-	if (bf_type->size == 1)
+	if (sz == 1)
 		raw = *(uint8_t *)ptr;
-	else if (bf_type->size == 2)
+	else if (sz == 2)
 		raw = *(uint16_t *)ptr;
-	else if (bf_type->size == 4)
+	else if (sz == 4)
 		raw = *(uint32_t *)ptr;
-	else if (bf_type->size == 8)
+	else
 		raw = *(uint64_t *)ptr;
 
 	uint64_t mask = (bit_w >= 64) ? ~(uint64_t)0 : ((uint64_t)1 << bit_w) - 1;
 	uint64_t val = (raw >> bit_off) & mask;
+	bool is_signed = ffi_bitfield_kind_is_signed(bf_kind);
 
 	if (ffi_is_64bit_int(bf_kind)) {
 		char buf[32];
-		int is_unsigned = (bf_kind == FFI_KIND_UINT64 || bf_kind == FFI_KIND_ULONGLONG ||
-						   (bf_kind == FFI_KIND_SIZE_T && sizeof(size_t) == 8) ||
-						   (bf_kind == FFI_KIND_UINTPTR_T && sizeof(uintptr_t) == 8) ||
-						   (bf_kind == FFI_KIND_ULONG && sizeof(unsigned long) == 8));
-		if (is_unsigned) {
+		if (!is_signed) {
 			snprintf(buf, sizeof(buf), "%llu", (unsigned long long)val);
 		} else {
 			int64_t sval = (int64_t)val;
@@ -517,6 +538,11 @@ void ffi_read_bitfield(VM *vm, FFI_Context *ctx, void *ptr, FFI_TypeKind bf_kind
 			snprintf(buf, sizeof(buf), "%lld", (long long)sval);
 		}
 		ring_vm_api_retstring(vm, buf);
+	} else if (is_signed) {
+		int64_t sval = (int64_t)val;
+		if (bit_w < 64 && (val & ((uint64_t)1 << (bit_w - 1))))
+			sval = (int64_t)(val | ~mask);
+		ring_vm_api_retnumber(vm, (double)sval);
 	} else {
 		ring_vm_api_retnumber(vm, (double)val);
 	}
@@ -525,9 +551,14 @@ void ffi_read_bitfield(VM *vm, FFI_Context *ctx, void *ptr, FFI_TypeKind bf_kind
 void ffi_write_bitfield(VM *vm, FFI_Context *ctx, void *ptr, FFI_TypeKind bf_kind, int bit_off,
 						int bit_w, uint64_t new_val)
 {
-	FFI_Type *bf_type = ffi_type_primitive(ctx, bf_kind);
-	if (!bf_type) {
-		ring_vm_error(vm, "ffi_set: bitfield type unknown");
+	(void)ctx;
+	size_t sz = ffi_get_primitive_size(bf_kind);
+	if (sz != 1 && sz != 2 && sz != 4 && sz != 8) {
+		ring_vm_error(vm, "ffi_set: unsupported bitfield type");
+		return;
+	}
+	if (bit_off < 0 || bit_w <= 0 || bit_off >= 64 || bit_w > 64 || bit_off + bit_w > 64) {
+		ring_vm_error(vm, "ffi_set: bitfield range out of bounds");
 		return;
 	}
 
@@ -535,24 +566,24 @@ void ffi_write_bitfield(VM *vm, FFI_Context *ctx, void *ptr, FFI_TypeKind bf_kin
 	new_val &= mask;
 
 	uint64_t raw = 0;
-	if (bf_type->size == 1)
+	if (sz == 1)
 		raw = *(uint8_t *)ptr;
-	else if (bf_type->size == 2)
+	else if (sz == 2)
 		raw = *(uint16_t *)ptr;
-	else if (bf_type->size == 4)
+	else if (sz == 4)
 		raw = *(uint32_t *)ptr;
-	else if (bf_type->size == 8)
+	else
 		raw = *(uint64_t *)ptr;
 
 	raw &= ~(mask << bit_off);
 	raw |= (new_val << bit_off);
 
-	if (bf_type->size == 1)
+	if (sz == 1)
 		*(uint8_t *)ptr = (uint8_t)raw;
-	else if (bf_type->size == 2)
+	else if (sz == 2)
 		*(uint16_t *)ptr = (uint16_t)raw;
-	else if (bf_type->size == 4)
+	else if (sz == 4)
 		*(uint32_t *)ptr = (uint32_t)raw;
-	else if (bf_type->size == 8)
+	else
 		*(uint64_t *)ptr = (uint64_t)raw;
 }
