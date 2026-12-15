@@ -722,6 +722,98 @@ FFI_Type *ffi_type_parse(FFI_Context *ctx, const char *type_str)
 	return result;
 }
 
+FFI_Type *ffi_type_parse_array(FFI_Context *ctx, const char *type_str, size_t *array_count)
+{
+	if (array_count)
+		*array_count = 0;
+	if (!ctx || !type_str)
+		return NULL;
+
+	ctx->error_msg[0] = '\0';
+	char *buf = (char *)ring_state_malloc(ctx->ring_state, strlen(type_str) + 1);
+	if (!buf) {
+		ffi_set_error(ctx, "Out of memory parsing type");
+		return NULL;
+	}
+	strcpy(buf, type_str);
+
+	size_t total = 0;
+	size_t len = strlen(buf);
+	while (len > 0) {
+		while (len > 0 && isspace((unsigned char)buf[len - 1]))
+			buf[--len] = '\0';
+		if (len == 0 || buf[len - 1] != ']')
+			break;
+
+		size_t open = len - 1;
+		while (open > 0 && buf[open] != '[')
+			open--;
+		if (buf[open] != '[') {
+			ffi_set_error(ctx, "Invalid array syntax in type '%s'", type_str);
+			ring_state_free(ctx->ring_state, buf);
+			return NULL;
+		}
+
+		size_t dim = 0;
+		bool have_digit = false;
+		for (size_t i = open + 1; i < len - 1; i++) {
+			unsigned char c = (unsigned char)buf[i];
+			if (isspace(c))
+				continue;
+			if (!isdigit(c)) {
+				ffi_set_error(ctx, "Invalid array dimension in type '%s'", type_str);
+				ring_state_free(ctx->ring_state, buf);
+				return NULL;
+			}
+			have_digit = true;
+			size_t d = (size_t)(c - '0');
+			if (dim > (SIZE_MAX - d) / 10) {
+				ffi_set_error(ctx, "Array dimension overflow in type '%s'", type_str);
+				ring_state_free(ctx->ring_state, buf);
+				return NULL;
+			}
+			dim = dim * 10 + d;
+		}
+		if (!have_digit || dim == 0) {
+			ffi_set_error(ctx, "Invalid array dimension in type '%s'", type_str);
+			ring_state_free(ctx->ring_state, buf);
+			return NULL;
+		}
+		if (total == 0) {
+			total = dim;
+		} else {
+			if (dim > SIZE_MAX / total) {
+				ffi_set_error(ctx, "Array size overflow in type '%s'", type_str);
+				ring_state_free(ctx->ring_state, buf);
+				return NULL;
+			}
+			total *= dim;
+		}
+		buf[open] = '\0';
+		len = open;
+	}
+
+	while (len > 0 && isspace((unsigned char)buf[len - 1]))
+		buf[--len] = '\0';
+	if (len == 0 || strchr(buf, '[') || strchr(buf, ']')) {
+		ffi_set_error(ctx, "Invalid array syntax in type '%s'", type_str);
+		ring_state_free(ctx->ring_state, buf);
+		return NULL;
+	}
+
+	FFI_Type *type = ffi_type_parse(ctx, buf);
+	if (!type) {
+		if (ctx->error_msg[0] == '\0')
+			ffi_set_error(ctx, "Unknown type: '%s'", type_str);
+		ring_state_free(ctx->ring_state, buf);
+		return NULL;
+	}
+	if (array_count)
+		*array_count = total;
+	ring_state_free(ctx->ring_state, buf);
+	return type;
+}
+
 RING_FUNC(ring_cffi_typeof)
 {
 	if (RING_API_PARACOUNT < 1 || !RING_API_ISSTRING(1)) {

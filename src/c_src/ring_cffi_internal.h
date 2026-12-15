@@ -296,6 +296,10 @@ char *ffi_cstring_unescape(RingState *state, const char *src);
 FFI_Type *ffi_type_primitive(FFI_Context *ctx, FFI_TypeKind kind);
 FFI_Type *ffi_type_ptr(FFI_Context *ctx, FFI_Type *base);
 FFI_Type *ffi_type_parse(FFI_Context *ctx, const char *type_str);
+/* Parse a field type with optional trailing inline array dimensions such as
+   "char[16]" or "int[2][3]". Sets *array_count to the total element count
+   (0 for a scalar). */
+FFI_Type *ffi_type_parse_array(FFI_Context *ctx, const char *type_str, size_t *array_count);
 size_t ffi_sizeof(FFI_Type *type);
 size_t ffi_get_primitive_size(FFI_TypeKind kind);
 bool ffi_is_64bit_int(FFI_TypeKind kind);

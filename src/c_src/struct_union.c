@@ -418,14 +418,14 @@ RING_FUNC(ring_cffi_struct)
 			const char *field_name = ring_list_getstring(field_def, 1);
 			const char *field_type = ring_list_getstring(field_def, 2);
 
-			FFI_Type *type = ffi_type_parse(ctx, field_type);
+			size_t array_count = 0;
+			FFI_Type *type = ffi_type_parse_array(ctx, field_type, &array_count);
 			if (!type) {
-				ffi_set_error(ctx, "ffi_struct: unknown field type '%s' for field '%s'",
-							  field_type, field_name);
 				RING_API_ERROR(ffi_get_error(ctx));
 				return;
 			}
-			if (ffi_struct_add_field(ctx, st, field_name, type, 0) != 0) {
+			if (ffi_struct_add_field_full(ctx, st, field_name, type, 0, false,
+										  array_count) != 0) {
 				RING_API_ERROR("ffi_struct: out of memory adding field");
 				return;
 			}
@@ -892,14 +892,13 @@ RING_FUNC(ring_cffi_union)
 			const char *field_name = ring_list_getstring(field_def, 1);
 			const char *field_type = ring_list_getstring(field_def, 2);
 
-			FFI_Type *type = ffi_type_parse(ctx, field_type);
+			size_t array_count = 0;
+			FFI_Type *type = ffi_type_parse_array(ctx, field_type, &array_count);
 			if (!type) {
-				ffi_set_error(ctx, "ffi_union: unknown field type '%s' for field '%s'", field_type,
-							  field_name);
 				RING_API_ERROR(ffi_get_error(ctx));
 				return;
 			}
-			if (ffi_union_add_field(ctx, ut, field_name, type, 0) != 0) {
+			if (ffi_union_add_field(ctx, ut, field_name, type, array_count) != 0) {
 				RING_API_ERROR("ffi_union: out of memory adding field");
 				return;
 			}

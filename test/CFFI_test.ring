@@ -448,6 +448,7 @@ class CFFITest
 		run("test_cdef_union_inline_array_layout", :test_cdef_union_inline_array_layout)
 		run("test_variadic_double_promotion", :test_variadic_double_promotion)
 		run("test_cdef_unknown_field_type_rejected", :test_cdef_unknown_field_type_rejected)
+		run("test_highlevel_inline_array_fields", :test_highlevel_inline_array_fields)
 		? ""
 
 		# Cleanup
@@ -2521,6 +2522,74 @@ class CFFITest
 		assertEq(cffi_union_size(t), 16, "union with char[16] must be 16 bytes")
 		assertEq(cffi_field_offset(t, "data"), 0, "InlineArrUnion.data offset")
 		assertEq(cffi_field_offset(t, "i"), 0, "InlineArrUnion.i offset")
+
+	func test_highlevel_inline_array_fields
+		tBuf = cffi_struct("HLInlineArrBuf", [
+			["data", "char[16]"],
+			["size", "int"]
+		])
+		assertEq(cffi_struct_size(tBuf), 20, "high-level struct char[16] size")
+		assertEq(cffi_field_offset(tBuf, "data"), 0, "high-level array field offset")
+		assertEq(cffi_field_offset(tBuf, "size"), 16, "field after high-level array offset")
+		pBuf = cffi_struct_new(tBuf)
+		pData = cffi_field(pBuf, tBuf, "data")
+		for i = 0 to 15
+			cffi_set(cffi_offset(pData, i), "char", 65 + i)
+		next
+		pSize = cffi_field(pBuf, tBuf, "size")
+		cffi_set(pSize, "int", 1234)
+		for i = 0 to 15
+			assertEq(cffi_get(cffi_offset(pData, i), "char"), 65 + i, "struct array elements intact")
+		next
+		assertEq(cffi_get(pSize, "int"), 1234, "field after struct array intact")
+
+		tMat = cffi_struct("HLInlineMat", [
+			["m", "int[2][3]"],
+			["tag", "int"]
+		])
+		assertEq(cffi_struct_size(tMat), 28, "high-level multi-dim array size")
+		assertEq(cffi_field_offset(tMat, "tag"), 24, "tag after multi-dim array offset")
+
+		tSpaced = cffi_struct("HLInlineSpaced", [
+			["m", "int [2] [3]"],
+			["tag", "int"]
+		])
+		assertEq(cffi_struct_size(tSpaced), 28, "spaced array syntax size")
+		assertEq(cffi_field_offset(tSpaced, "tag"), 24, "spaced array syntax offset")
+
+		tPtrArr = cffi_struct("HLPtrArr", [
+			["items", "char*[4]"],
+			["count", "int"]
+		])
+		nPtrSize = cffi_sizeof("ptr")
+		assertEq(cffi_field_offset(tPtrArr, "count"), 4 * nPtrSize, "pointer array field offset")
+		assert(cffi_struct_size(tPtrArr) >= 4 * nPtrSize + cffi_sizeof("int"),
+			"pointer array contributes to struct size")
+
+		tUnion = cffi_union("HLInlineArrUnion", [
+			["data", "char[16]"],
+			["i", "int"]
+		])
+		assertEq(cffi_union_size(tUnion), 16, "high-level union char[16] size")
+		assertEq(cffi_field_offset(tUnion, "data"), 0, "high-level union array offset")
+		assertEq(cffi_field_offset(tUnion, "i"), 0, "high-level union scalar offset")
+		pUnion = cffi_union_new(tUnion)
+		pUData = cffi_field(pUnion, tUnion, "data")
+		for i = 0 to 15
+			cffi_set(cffi_offset(pUData, i), "char", 97 + i)
+		next
+		for i = 0 to 15
+			assertEq(cffi_get(cffi_offset(pUData, i), "char"), 97 + i, "union array elements intact")
+		next
+		pUI = cffi_field(pUnion, tUnion, "i")
+		cffi_set(pUI, "int", 0x41424344)
+		assertEq(cffi_get(pUI, "int"), 0x41424344, "union scalar field intact")
+
+		tUMat = cffi_union("HLInlineArrUnionMat", [
+			["m", "int[2][3]"],
+			["d", "double"]
+		])
+		assertEq(cffi_union_size(tUMat), 24, "high-level union multi-dim array size")
 
 	func test_variadic_double_promotion
 		oTest = new FFI(cLibcPath)
